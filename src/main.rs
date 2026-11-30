@@ -19,6 +19,7 @@ mod gitlab;
 mod local;
 mod login;
 mod lsp;
+mod mcp;
 mod native;
 mod openai;
 mod post;
@@ -39,7 +40,7 @@ use std::time::Duration;
 
 /// Review a GitHub pull request, a GitLab merge request (or a local worktree) in a
 /// local web UI and post the findings as line-anchored inline comments.
-#[derive(Parser)]
+#[derive(Parser, Clone)]
 #[command(version)]
 struct Args {
     /// What to review: a pull/merge request (URL, <owner>/<repo>#<number>,
@@ -145,6 +146,13 @@ struct Args {
     /// Skip the check for a newer release (also: REVIEW_MASTER_NO_UPDATE=1)
     #[arg(long)]
     no_update: bool,
+    /// Run as Claude Code's MCP server (stdio): the session opens reviews with a tool and
+    /// answers the review UI's questions itself. Claude Code starts this; see --install-mcp
+    #[arg(long)]
+    mcp: bool,
+    /// Register `review-master --mcp` with Claude Code (`claude mcp add --scope user`) and exit
+    #[arg(long)]
+    install_mcp: bool,
 }
 
 fn parse_lsp(raw: &str) -> Result<(String, String), String> {
@@ -166,6 +174,27 @@ fn open_browser(url: &str) {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn();
+}
+
+/// Register `review-master --mcp` with Claude Code (user scope) and say how to start it.
+fn install_mcp() -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| format!("cannot find this executable: {e}"))?;
+    let status = std::process::Command::new("claude")
+        .args(["mcp", "add", "--scope", "user", mcp::SERVER_NAME, "--"])
+        .arg(&exe)
+        .arg("--mcp")
+        .status()
+        .map_err(|e| format!("cannot run `claude` (Claude Code): {e}"))?;
+    if !status.success() {
+        return Err(format!("`claude mcp add` failed; if `{}` is already registered, `claude mcp remove --scope user {}` first", mcp::SERVER_NAME, mcp::SERVER_NAME));
+    }
+    println!(
+        "registered `{} --mcp` with Claude Code as `{}`.\nStart Claude Code with the review-master channel so the review UI can talk to the session:\n  claude --dangerously-load-development-channels server:{}\nthen ask it to open a review (\"open review-master\").",
+        exe.display(),
+        mcp::SERVER_NAME,
+        mcp::SERVER_NAME
+    );
+    Ok(())
 }
 
 /// What a run reviews, however it was acquired.
@@ -254,6 +283,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         print!("{}", skill::SKILL);
         return Ok(());
     }
+    if args.mcp {
+        // Claude Code reads the protocol on stdout: nothing else may be printed there.
+        return Ok(mcp::serve(args).await?);
+    }
+    if args.install_mcp {
+        install_mcp()?;
+        return Ok(());
+    }
     if let Some(target) = args.install_skill {
         for path in skill::install(target)? {
             println!("installed the review-master skill at {}", path.display());
@@ -278,19 +315,51 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         configure::run(config::load()?).await?;
         return Ok(());
     }
-    let mut cfg = config::load()?;
+    let cfg = config::load()?;
     // First interactive launch without a configuration: set one up, then carry on.
     let engine_flags = args.engine.is_some() || args.model.is_some() || args.effort.is_some() || args.openai_base_url.is_some();
     if cfg.is_none() && !engine_flags && term::interactive() {
         println!("No review-master configuration yet; let's set it up first (`review-master --configure` changes it later).\n");
-        cfg = Some(configure::run(None).await?);
+        configure::run(None).await?;
     }
-    let cfg = cfg.unwrap_or_default();
+    let prepared = prepare(&args, None).await?;
+    println!("open {}", prepared.url);
+    if !args.no_open {
+        open_browser(&prepared.url);
+    }
+    prepared.serve().await?;
+    Ok(())
+}
+
+/// A review ready to serve: its state, where, and what keeps a temporary checkout alive.
+struct Prepared {
+    state: std::sync::Arc<server::AppState>,
+    listener: tokio::net::TcpListener,
+    url: String,
+    checkout: Option<pr::Checkout>,
+}
+
+impl Prepared {
+    /// Serve until Exit (or Ctrl-C); then the temporary checkout goes.
+    async fn serve(self) -> std::io::Result<()> {
+        let result = server::serve(self.listener, self.state).await;
+        drop(self.checkout);
+        result
+    }
+}
+
+/// Acquire what `args` names, start its engine and bind the UI. `session`: opened by a
+/// Claude Code session (`--mcp`), which is then the engine unless `--engine` says otherwise.
+async fn prepare(args: &Args, session: Option<std::sync::Arc<mcp::Link>>) -> Result<Prepared, String> {
+    let cfg = config::load()?.unwrap_or_default();
     let env = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
     let mut choice = config::choose(&cfg, args.engine, args.model.clone(), args.effort.clone());
     // $OPENAI_MODEL sits between flags and the configuration.
     if choice.engine == engine::Kind::OpenAi && args.model.is_none() {
         choice.model = env("OPENAI_MODEL").or(choice.model);
+    }
+    if session.is_some() && args.engine.is_none() {
+        choice = config::Choice { engine: engine::Kind::Session, model: None, effort: None };
     }
 
     // The positional target may be a PR reference or a path to a checkout/worktree.
@@ -330,6 +399,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         openai_base_url: args.openai_base_url.clone().or_else(|| env("OPENAI_BASE_URL")).or(cfg.openai_base_url).unwrap_or_else(|| openai::DEFAULT_BASE_URL.to_owned()),
         openai_api_key: env("OPENAI_API_KEY").or(cfg.openai_api_key),
         timeout: Duration::from_secs(args.timeout_mins.max(1) * 60),
+        session,
     };
     let engine = engine::start(choice.engine, choice.model, &opts, &change.root, &cache_dir).await?;
     if let Some(effort) = &choice.effort {
@@ -384,17 +454,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Ok(l) => l,
         Err(e) => {
             eprintln!("note: {}:{} is busy ({e}); using a free port", args.host, args.port);
-            tokio::net::TcpListener::bind((args.host.as_str(), 0)).await?
+            tokio::net::TcpListener::bind((args.host.as_str(), 0)).await.map_err(|e| format!("cannot listen on {}: {e}", args.host))?
         }
     };
-    let url = format!("http://{}", listener.local_addr()?);
-    println!("open {url}");
-    if !args.no_open {
-        open_browser(&url);
-    }
-    server::serve(listener, state).await?;
-    drop(change._checkout); // removes the temporary worktree
-    Ok(())
+    let url = format!("http://{}", listener.local_addr().map_err(|e| e.to_string())?);
+    Ok(Prepared { state, listener, url, checkout: change._checkout })
 }
 
 /// `$XDG_CACHE_HOME/review-master/<host>/<project>` (default `~/.cache/…`).

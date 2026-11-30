@@ -37,6 +37,10 @@ pub struct AppState {
     change: RwLock<Arc<Snapshot>>,
     /// `Some` in local mode: what the change is read from.
     local: Option<local::Source>,
+    /// Live updates for open pages (`GET /api/events`): the change moved, permission prompts.
+    pub events: tokio::sync::broadcast::Sender<Value>,
+    /// Set when serving ends; background loops (the worktree watcher) stop.
+    stopped: std::sync::atomic::AtomicBool,
     /// What this review currently covers (runtime exclusions applied).
     scope: Mutex<Scope>,
     scope_file: PathBuf,
@@ -156,17 +160,20 @@ impl AppState {
             .and_then(|b| serde_json::from_slice::<StoredFlows>(&b).ok())
             .filter(|s| s.head == change.key && s.version == flows::VERSION)
             .map(|s| s.flows);
+        let key = change.key.clone();
         Arc::new(AppState {
             root,
             pr,
             branch,
+            events: tokio::sync::broadcast::channel(64).0,
+            stopped: std::sync::atomic::AtomicBool::new(false),
             change: RwLock::new(Arc::new(change)),
             local,
             scope: Mutex::new(scope),
             scope_file,
-            summary: Mutex::new(SummaryState { text: summary_text, job: None }),
+            summary: Mutex::new(SummaryState { key: summary_text.as_ref().map(|_| key.clone()), text: summary_text, job: None }),
             summary_file,
-            flows: Mutex::new(FlowsState { flows: stored_flows, job: None }),
+            flows: Mutex::new(FlowsState { key: stored_flows.as_ref().map(|_| key.clone()), flows: stored_flows, job: None }),
             flows_file,
             findings: Mutex::new(findings::Store::load(findings_file)),
             engine: Mutex::new(Arc::new(engine.engine)),
@@ -234,6 +241,47 @@ impl AppState {
         if let Ok(bytes) = serde_json::to_vec_pretty(&stored) {
             let _ = fs::write(&self.scope_file, bytes);
         }
+    }
+
+    /// Stop serving (Exit in the UI, or Claude Code closing the review).
+    pub fn stop(&self) {
+        self.shutdown.notify_one();
+    }
+
+    /// Files in the review now.
+    pub fn file_count(&self) -> usize {
+        self.scope.lock().unwrap().model.files.len()
+    }
+
+    /// Re-read a local change (blocking: runs git). `None` when it is as before; else
+    /// the snapshot is swapped (drafts, chats and exclusions stay) and the event for open
+    /// pages names the files whose diff changed or went away.
+    fn reread(&self) -> Result<Option<Value>, String> {
+        let source = self.local.as_ref().ok_or("not a local review")?;
+        let change = source.read(&self.root)?;
+        if change.model.files.is_empty() {
+            return Err("nothing to review: the diff is empty after exclusions".into());
+        }
+        let old = self.change();
+        if change.key == old.key {
+            return Ok(None);
+        }
+        let snapshot = Snapshot::local(change);
+        let before: HashMap<&str, String> = old.full.files.iter().map(|f| (f.path.as_str(), file_sig(f))).collect();
+        let changed: Vec<&str> = snapshot.full.files.iter().filter(|f| before.get(f.path.as_str()) != Some(&file_sig(f))).map(|f| f.path.as_str()).collect();
+        let removed: Vec<&str> = old.full.files.iter().filter(|f| snapshot.full.file(&f.path).is_none()).map(|f| f.path.as_str()).collect();
+        let event = json!({ "type": "change", "changed": changed, "removed": removed, "head": snapshot.head_sha });
+        {
+            let mut scope = self.scope.lock().unwrap();
+            let mut excluded: Vec<String> = scope.excluded.iter().filter(|p| snapshot.full.file(p).is_some()).cloned().collect();
+            if excluded.len() == snapshot.full.files.len() {
+                excluded.clear();
+            }
+            *scope = build_scope(&snapshot.full, excluded);
+            self.save_scope(&scope.excluded);
+        }
+        *self.change.write().unwrap() = Arc::new(snapshot);
+        Ok(Some(event))
     }
 }
 
@@ -442,15 +490,74 @@ pub async fn serve(listener: TcpListener, state: Arc<AppState>) -> std::io::Resu
         .route("/api/login", get(login_state).post(start_login))
         .route("/api/login/input", post_to(login_input))
         .route("/api/login/cancel", post_to(cancel_login))
+        .route("/api/events", get(events))
+        .route("/api/permissions", get(permissions))
+        .route("/api/permission", post_to(permission_verdict))
         .with_state(state.clone());
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            tokio::select! {
-                _ = tokio::signal::ctrl_c() => {}
-                _ = state.shutdown.notified() => println!("review-master: stopped from the browser"),
+    // A page on another site that resolves its name to 127.0.0.1 (DNS rebinding) must not
+    // reach the API: on loopback, only `localhost` names are answered.
+    let loopback = listener.local_addr().is_ok_and(|a| a.ip().is_loopback());
+    let app = if loopback { app.layer(axum::middleware::from_fn(local_host_only)) } else { app };
+    if state.local.is_some() {
+        tokio::spawn(watch_worktree(state.clone()));
+    }
+    let result = axum::serve(listener, app)
+        .with_graceful_shutdown({
+            let state = state.clone();
+            async move {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = state.shutdown.notified() => println!("review-master: stopped from the browser"),
+                }
+                // Open event streams end, or shutting down would wait for them.
+                state.stopped.store(true, std::sync::atomic::Ordering::Relaxed);
+                let _ = state.events.send(json!({ "type": "stopped" }));
             }
         })
-        .await
+        .await;
+    state.stopped.store(true, std::sync::atomic::Ordering::Relaxed);
+    result
+}
+
+async fn local_host_only(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let host = req.headers().get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or("");
+    if is_local_host(host) {
+        next.run(req).await
+    } else {
+        (StatusCode::FORBIDDEN, "review-master answers only on localhost").into_response()
+    }
+}
+
+/// `Host` names this machine by a loopback name (any port).
+fn is_local_host(host: &str) -> bool {
+    let name = match host.rsplit_once(':') {
+        Some((name, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => name,
+        _ => host,
+    };
+    let name = name.to_ascii_lowercase();
+    matches!(name.as_str(), "localhost" | "127.0.0.1" | "[::1]") || name.ends_with(".localhost")
+}
+
+/// Server-sent events for open pages: `change` (files whose diff moved), `permission`
+/// prompts from the Claude Code session, `stopped`.
+async fn events(State(st): State<Arc<AppState>>) -> axum::response::sse::Sse<impl futures_util::Stream<Item = Result<axum::response::sse::Event, std::convert::Infallible>>> {
+    use tokio::sync::broadcast::error::RecvError;
+    let stream = futures_util::stream::unfold((st.events.subscribe(), false), |(mut rx, done)| async move {
+        if done {
+            return None;
+        }
+        loop {
+            match rx.recv().await {
+                Ok(v) => {
+                    let end = v["type"] == "stopped";
+                    return Some((Ok(axum::response::sse::Event::default().data(v.to_string())), (rx, end)));
+                }
+                Err(RecvError::Lagged(_)) => continue,
+                Err(RecvError::Closed) => return None,
+            }
+        }
+    });
+    axum::response::sse::Sse::new(stream).keep_alive(axum::response::sse::KeepAlive::default())
 }
 
 /// Stop serving, once this response is on its way (the UI's Exit button).
@@ -473,12 +580,36 @@ fn engine_json(st: &AppState) -> Value {
     })
 }
 
+/// The Claude Code session, when it opened this review.
+fn session_link(st: &AppState) -> Option<Arc<crate::mcp::Link>> {
+    st.engine_opts.lock().unwrap().session.clone()
+}
+
+/// Permission prompts the Claude Code session relayed and nobody answered here yet.
+async fn permissions(State(st): State<Arc<AppState>>) -> Json<Value> {
+    Json(json!({ "prompts": session_link(&st).map(|l| l.permissions()).unwrap_or_default() }))
+}
+
+#[derive(Deserialize)]
+struct Verdict {
+    request_id: String,
+    allow: bool,
+}
+
+/// Allow or deny a tool use the Claude Code session asked about.
+async fn permission_verdict(State(st): State<Arc<AppState>>, Json(req): Json<Verdict>) -> ApiResult {
+    let link = session_link(&st).ok_or_else(|| fail(StatusCode::BAD_REQUEST, "no Claude Code session opened this review"))?;
+    link.verdict(&req.request_id, req.allow).map_err(|e| fail(StatusCode::NOT_FOUND, e))?;
+    Ok(Json(json!({})))
+}
+
 /// Every engine with whether it is usable, the OpenAI-compatible server, and a
 /// sign-in in progress. The checks run the CLIs (`codex login status`, …).
 async fn engines_state(State(st): State<Arc<AppState>>) -> ApiResult {
     let opts = st.engine_opts.lock().unwrap().clone();
     let checked = tokio::task::spawn_blocking(move || {
-        EngineKind::ALL.iter().map(|k| (*k, engine::availability(*k, &opts))).collect::<Vec<_>>()
+        let session = opts.session.is_some().then_some(EngineKind::Session);
+        session.into_iter().chain(EngineKind::ALL).map(|k| (k, engine::availability(k, &opts))).collect::<Vec<_>>()
     })
     .await
     .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -560,11 +691,13 @@ async fn switch_engine(State(st): State<Arc<AppState>>, Json(req): Json<EngineRe
     *st.engine_opts.lock().unwrap() = opts.clone();
     *st.engine.lock().unwrap() = engine;
     *st.effort.lock().unwrap() = effort.clone();
-    let saved = save_engine_choice(&req, model, effort, &opts);
     let mut out = engine_json(&st);
-    match saved {
-        Ok(path) => out["saved"] = json!(path.display().to_string()),
-        Err(e) => out["save_error"] = json!(e),
+    // The session exists only while it has the review open: nothing to save.
+    if req.kind != EngineKind::Session {
+        match save_engine_choice(&req, model, effort, &opts) {
+            Ok(path) => out["saved"] = json!(path.display().to_string()),
+            Err(e) => out["save_error"] = json!(e),
+        }
     }
     Ok(Json(out))
 }
@@ -647,21 +780,25 @@ async fn asset(content_type: &'static str, body: &'static str) -> Response {
 
 // ---- handlers ---------------------------------------------------------------
 
+/// Identifies a file's diff, so "viewed" marks reset (and live updates redraw it) when it changes.
+fn file_sig(f: &crate::diff::FileEntry) -> String {
+    let mut text = String::new();
+    Model::render_file(f, &mut text);
+    format!("{:016x}", xxhash_rust::xxh64::xxh64(text.as_bytes(), 0))
+}
+
 fn files_json(model: &Model) -> Vec<Value> {
     model
         .files
         .iter()
         .map(|f| {
-            // Identifies this file's diff, so "viewed" marks reset when it changes.
-            let mut text = String::new();
-            Model::render_file(f, &mut text);
             json!({
                 "path": f.path,
                 "status": f.status.api(),
                 "old_path": f.old_path,
                 "additions": f.additions,
                 "deletions": f.deletions,
-                "sig": format!("{:016x}", xxhash_rust::xxh64::xxh64(text.as_bytes(), 0)),
+                "sig": file_sig(f),
             })
         })
         .collect()
@@ -1038,6 +1175,10 @@ code spans for identifiers, fenced blocks only for real code.\n",
     p
 }
 
+const SESSION_CHAT_NOTE: &str = "\nThis comes from the review-master UI the reviewer opened from this session. If they ask \
+for a change, make it in the repository (review-master shows the edit live), then reply with what you changed; \
+otherwise just answer.\n";
+
 /// The first turn of a conversation that moves to another engine: the usual context,
 /// then the conversation so far, then the new question.
 fn handover_prompt(st: &AppState, anchor: Option<&Anchor>, history: &[(String, String)], question: &str) -> String {
@@ -1133,6 +1274,8 @@ async fn chat(State(st): State<Arc<AppState>>, Json(req): Json<ChatRequest>) -> 
             (id, session, prompt)
         }
     };
+    // The reviewer's own Claude Code session may change the code when asked.
+    let prompt = if kind == EngineKind::Session { format!("{prompt}{SESSION_CHAT_NOTE}") } else { prompt };
     let job = new_job(&mut st.jobs.lock().unwrap());
     let job_id = job.id;
     {
@@ -1464,41 +1607,53 @@ async fn set_scope(State(st): State<Arc<AppState>>, Json(req): Json<ScopeRequest
     Ok(Json(response))
 }
 
-/// Re-read a local review's change (the reviewer kept editing). Drafts, chats and
-/// exclusions stay; the summary and flows are dropped when the change differs.
+/// Re-read a local review's change (the reviewer, or the agent, kept editing).
 async fn refresh(State(st): State<Arc<AppState>>) -> ApiResult {
-    let source = st.local.clone().ok_or_else(|| fail(StatusCode::BAD_REQUEST, "only a local review re-reads its change; a request's head is fixed"))?;
-    let root = st.root.clone();
-    let read = tokio::task::spawn_blocking(move || source.read(&root)).await.map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let change = read.map_err(|e| fail(StatusCode::CONFLICT, e))?;
-    if change.model.files.is_empty() {
-        return Err(fail(StatusCode::CONFLICT, "nothing to review: the diff is empty after exclusions"));
+    if st.local.is_none() {
+        return Err(fail(StatusCode::BAD_REQUEST, "only a local review re-reads its change; a request's head is fixed"));
     }
-    if change.key == st.change().key {
-        return Ok(Json(json!({ "changed": false })));
-    }
-    let snapshot = Snapshot::local(change);
-    let files = snapshot.full.files.len();
-    {
-        let mut scope = st.scope.lock().unwrap();
-        let mut excluded: Vec<String> = scope.excluded.iter().filter(|p| snapshot.full.file(p).is_some()).cloned().collect();
-        if excluded.len() == files {
-            excluded.clear();
+    let st2 = st.clone();
+    let read = tokio::task::spawn_blocking(move || st2.reread()).await.map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    match read.map_err(|e| fail(StatusCode::CONFLICT, e))? {
+        Some(event) => {
+            let _ = st.events.send(event.clone());
+            Ok(Json(json!({ "changed": true, "event": event })))
         }
-        *scope = build_scope(&snapshot.full, excluded);
-        st.save_scope(&scope.excluded);
+        None => Ok(Json(json!({ "changed": false }))),
     }
-    *st.change.write().unwrap() = Arc::new(snapshot);
-    st.summary.lock().unwrap().text = None;
-    st.flows.lock().unwrap().flows = None;
-    Ok(Json(json!({ "changed": true, "files": files })))
+}
+
+/// Polls a local worktree once a second (cheaply: `git status` and file times) and
+/// re-reads the change when it moved, so the UI shows edits as they happen.
+async fn watch_worktree(st: Arc<AppState>) {
+    let root = st.root.clone();
+    let mut last = {
+        let root = root.clone();
+        tokio::task::spawn_blocking(move || local::fingerprint(&root)).await.ok().flatten()
+    };
+    while !st.stopped.load(std::sync::atomic::Ordering::Relaxed) {
+        tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+        let root = root.clone();
+        let now = tokio::task::spawn_blocking(move || local::fingerprint(&root)).await.ok().flatten();
+        if now.is_none() || now == last {
+            continue;
+        }
+        last = now;
+        let st2 = st.clone();
+        if let Ok(Ok(Some(event))) = tokio::task::spawn_blocking(move || st2.reread()).await {
+            let _ = st.events.send(event);
+        }
+    }
 }
 
 // ---- summary ----------------------------------------------------------------
 
+/// The summary and the change it describes (`key`): one written before the change moved
+/// on is still shown, marked outdated, rather than regenerated behind the reviewer's back.
 #[derive(Default)]
 struct SummaryState {
     text: Option<String>,
+    key: Option<String>,
     job: Option<u64>,
 }
 
@@ -1577,7 +1732,8 @@ async fn get_summary(State(st): State<Arc<AppState>>) -> ApiResult {
     {
         let s = st.summary.lock().unwrap();
         if let Some(text) = &s.text {
-            return Ok(Json(json!({ "summary": text, "job": null })));
+            let stale = s.key.as_deref() != Some(st.change().key.as_str());
+            return Ok(Json(json!({ "summary": text, "job": null, "stale": stale })));
         }
         if let Some(job) = s.job {
             let running = st.jobs.lock().unwrap().by_id.get(&job).is_some_and(|j| !j.inner.lock().unwrap().done);
@@ -1605,7 +1761,7 @@ fn spawn_summary(st: Arc<AppState>) -> ApiResult {
     };
     let st2 = st.clone();
     let engine = st.engine();
-    // A local change re-read meanwhile makes this summary stale: shown, not kept.
+    // The change may move on meanwhile: the summary is then shown marked outdated, not cached.
     let key = st.change().key.clone();
     tokio::spawn(async move {
         let prompt = summary_prompt(&st2);
@@ -1622,9 +1778,8 @@ fn spawn_summary(st: Arc<AppState>) -> ApiResult {
                 let current = st2.change().key == key;
                 {
                     let mut s = st2.summary.lock().unwrap();
-                    if current {
-                        s.text = Some(summary.clone());
-                    }
+                    s.text = Some(summary.clone());
+                    s.key = Some(key.clone());
                     s.job = None;
                 }
                 let stored = StoredSummary { head: key, summary: summary.clone() };
@@ -1647,6 +1802,8 @@ fn spawn_summary(st: Arc<AppState>) -> ApiResult {
 #[derive(Default)]
 struct FlowsState {
     flows: Option<flows::Flows>,
+    /// The change the flows describe (see [`SummaryState`]).
+    key: Option<String>,
     job: Option<u64>,
 }
 
@@ -1665,7 +1822,8 @@ fn job_running(st: &AppState, id: u64) -> bool {
 async fn get_flows(State(st): State<Arc<AppState>>) -> Json<Value> {
     let f = st.flows.lock().unwrap();
     let job = f.job.filter(|&id| job_running(&st, id));
-    Json(json!({ "flows": f.flows.as_ref().map(|x| &x.flows), "job": job }))
+    let stale = f.flows.is_some() && f.key.as_deref() != Some(st.change().key.as_str());
+    Json(json!({ "flows": f.flows.as_ref().map(|x| &x.flows), "job": job, "stale": stale }))
 }
 
 /// Generate the flows afresh; a generation already running is returned instead.
@@ -1696,7 +1854,7 @@ async fn generate_flows(State(st): State<Arc<AppState>>) -> ApiResult {
         match result {
             Ok(mut found) => {
                 flows::verify(&st2.root, &change.full, &mut found);
-                // A local change re-read meanwhile makes these flows stale: shown, not kept.
+                // The change moved on meanwhile: shown (marked outdated), not cached.
                 let current = st2.change().key == change.key;
                 let stored = StoredFlows { head: change.key.clone(), version: flows::VERSION, flows: found.clone() };
                 if let (true, Ok(bytes)) = (current, serde_json::to_vec_pretty(&stored)) {
@@ -1705,9 +1863,8 @@ async fn generate_flows(State(st): State<Arc<AppState>>) -> ApiResult {
                 let response = json!({ "flows": found.flows });
                 {
                     let mut f = st2.flows.lock().unwrap();
-                    if current {
-                        f.flows = Some(found);
-                    }
+                    f.flows = Some(found);
+                    f.key = Some(change.key.clone());
                     f.job = None;
                 }
                 job.finish(Ok(response));
@@ -1930,4 +2087,20 @@ async fn folds(State(st): State<Arc<AppState>>, Query(q): Query<PathQuery>) -> A
     ranges.sort_unstable();
     let test_folds: Vec<Value> = ranges.iter().map(|(s, e)| json!([s, e])).collect();
     Ok(Json(json!({ "test_folds": test_folds, "source": source })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_loopback_host_names_reach_the_api() {
+        for ok in ["localhost:7979", "127.0.0.1:17981", "[::1]:7979", "LOCALHOST", "review.localhost:80", "127.0.0.1"] {
+            assert!(is_local_host(ok), "{ok}");
+        }
+        // DNS rebinding: an attacker's name resolving to 127.0.0.1 keeps its own Host.
+        for bad in ["evil.example:7979", "localhost.evil.example", "127.0.0.1.nip.io:7979", "", "localhost:abc"] {
+            assert!(!is_local_host(bad), "{bad}");
+        }
+    }
 }

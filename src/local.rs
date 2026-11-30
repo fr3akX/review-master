@@ -84,7 +84,7 @@ fn untracked_diffs(root: &Path) -> Result<(String, usize), String> {
 }
 
 /// FNV-1a: stable across runs and Rust versions, unlike `DefaultHasher`.
-fn fingerprint(text: &str) -> u64 {
+fn fingerprint_text(text: &str) -> u64 {
     text.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
 }
 
@@ -113,11 +113,29 @@ impl Source {
             return Err(format!("nothing to review: {what}"));
         }
         let dirty = !git(root, &["status", "--porcelain"]).unwrap_or_default().is_empty();
-        let key = format!("{head}:{:016x}", fingerprint(&text));
+        let key = format!("{head}:{:016x}", fingerprint_text(&text));
         let mut model = Model::parse(&text);
         let skipped = diff::apply_excludes(&mut model, &self.exclude)?;
         Ok(LocalChange { model, skipped, head, branch, dirty, base, untracked_left_out, key })
     }
+}
+
+/// A cheap stamp of the worktree's state: `HEAD`, `git status`, and the size and
+/// modification time of every file it lists (so a second edit to an already changed
+/// file shows too). When it moves, the change is worth re-reading.
+pub fn fingerprint(root: &Path) -> Option<String> {
+    let head = git(root, &["rev-parse", "HEAD"]).ok()?;
+    let status = git(root, &["status", "--porcelain=v1", "-z", "--untracked-files=all"]).ok()?;
+    let mut stamp = format!("{head}\n{status}\n");
+    for entry in status.split('\0').filter(|e| !e.is_empty()) {
+        // `XY path`; a rename's second entry is the bare old path, which no longer exists.
+        let path = if entry.len() > 3 && entry.as_bytes()[2] == b' ' { &entry[3..] } else { entry };
+        if let Ok(meta) = std::fs::metadata(root.join(path)) {
+            let modified = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
+            stamp.push_str(&format!("{path}:{}:{modified}\n", meta.len()));
+        }
+    }
+    Some(format!("{:016x}", fingerprint_text(&stamp)))
 }
 
 /// A saved draft, as the Markdown export needs it.

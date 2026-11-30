@@ -6,36 +6,29 @@ export default async page => {
   const q = (fn, ...a) => page.eval(fn, ...a);
   const work = dirname(dirname(process.env.FAKE_GH_OUT));
   const demo = join(work, 'demo');
-  // Survives the page reloading under it.
-  const settle = async (fn, ms = 10000) => {
-    const t0 = Date.now();
-    for (;;) {
-      try { if (await q(fn)) return true; } catch { /* navigating */ }
-      if (Date.now() - t0 > ms) return false;
-      await page.sleep(150);
-    }
-  };
   await page.waitFor(() => document.querySelectorAll('section.file').length === 8);
   await page.sleep(800);
   check('local mode header', await q(() => document.querySelector('#pr-title').textContent.startsWith('Local review')));
   check('header names the base', await q(() => document.querySelector('#pr-meta').textContent.includes('against main')), await q(() => document.querySelector('#pr-meta').textContent));
   check('no PR comments UI', await q(() => document.querySelector('#remote-toggle').hidden && document.querySelector('#remote-retry').hidden));
 
-  // ── Reload changes: an edit and an untracked file show up; drafts stay
+  // ── Live updates: edits and an untracked file show up by themselves, in place; drafts stay
   await q(() => fetch('/api/draft', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ path: 'src/store/cache.rs', line: 17, side: 'RIGHT', severity: 'major', body: '**Count hits atomically.**\n\nUse an `AtomicU64`.' }) }));
   await q(() => document.querySelector('#btn-reload').click());
   await page.waitFor(() => document.querySelector('.toast') && document.querySelector('.toast').textContent.includes('No changes'));
   check('Reload without edits says so', true);
+  await q(() => { window.__samePage = true; });
   writeFileSync(join(demo, 'NOTES.md'), '# Notes\n\nAn untracked file.\n');
   const handler = join(demo, 'src/api/handler.py');
   const original = readFileSync(handler, 'utf8');
   writeFileSync(handler, original + '\n# edited while reviewing\n');
-  await q(() => { window.__beforeReload = true; document.querySelector('#btn-reload').click(); });
-  const reloaded = await settle(() => !window.__beforeReload && document.querySelectorAll('section.file').length === 9);
-  check('Reload re-reads the worktree (untracked file added)', reloaded && await q(() => [...document.querySelectorAll('#file-list .file-item')].some(b => b.title === 'NOTES.md')),
+  const live = await page.waitFor(() => document.querySelectorAll('section.file').length === 9, 6000).catch(() => false);
+  check('edits on disk appear by themselves, without reloading the page', live && await q(() => window.__samePage === true && [...document.querySelectorAll('#file-list .file-item')].some(b => b.title === 'NOTES.md')),
     await q(() => [...document.querySelectorAll('#file-list .file-item')].map(b => b.title).join()));
+  check('the edited file shows its new diff', await q(() => fetch('/api/diff?path=src/api/handler.py').then(r => r.json()).then(d => JSON.stringify(d).includes('edited while reviewing'))));
+  await page.waitFor(() => document.querySelector('.toast') && [...document.querySelectorAll('.toast')].some(t => t.textContent.includes('changed on disk')));
   await page.waitFor(() => document.querySelector('.card.draft'));
-  check('drafts survive a reload', await q(() => document.querySelectorAll('.card.draft').length === 1));
+  check('drafts stay', await q(() => document.querySelectorAll('.card.draft').length === 1));
 
   // ── Save review: Markdown in the cache directory, in the findings shape
   await q(() => { window.confirm = () => true; });

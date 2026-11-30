@@ -54,10 +54,11 @@ const S = {
   sym: null, // { el } — open symbol (LSP) popup
   foldOverrides: new Map(), // "path|foldKey" → open: per-fold choices since the last tests-toggle flip (persisted)
   foldCache: new Map(), // path → Promise<ranges> from /api/folds
-  summary: { text: null, act: null, running: false, error: null, loadFailed: false, collapsed: false, jobId: null }, // PR summary card
+  summary: { text: null, stale: false, act: null, running: false, error: null, loadFailed: false, collapsed: false, jobId: null }, // PR summary card; stale: written for an earlier state of a local change
   lspWarm: new Set(), // paths whose language server was asked to start
   findings: { list: [], sources: [], show: true, showAll: false, notice: null, paste: '' }, // imported LLM review findings
-  flows: { list: null, act: null, running: false, error: null, collapsed: false, jobId: null }, // PR flows card
+  flows: { list: null, stale: false, act: null, running: false, error: null, collapsed: false, jobId: null }, // PR flows card
+  events: null, // EventSource for live updates (GET /api/events)
   walk: null, // { flow, fi, index, playing, timer, marks, note } while walking a flow
   composers: new Map(), // key → { key, path, akey, el, ta, inViewer }
   exiting: false, // the server was told to stop
@@ -399,9 +400,8 @@ function renderHeader() {
   renderEngineChip();
 }
 
-// Local review: the server re-reads the worktree; the page reloads to show what changed.
+// Local review: re-read the worktree now (it is also watched; this is for the impatient).
 async function reloadChanges(btn) {
-  if (unsavedText() && !confirm('Reloading shows the new changes; comment text you have not saved as a draft will be lost. Reload?')) return;
   btn.disabled = true;
   btn.textContent = 'Reading…';
   let r;
@@ -410,13 +410,126 @@ async function reloadChanges(btn) {
   } catch {
     r = null;
   }
-  if (r && r.changed) {
-    location.reload();
-    return;
-  }
   btn.disabled = false;
   btn.textContent = 'Reload changes';
-  if (r) toast('No changes since the last read', 'info', 3000);
+  if (r && r.changed) {
+    if (!S.events || S.events.readyState !== EventSource.OPEN) await applyChange(r.event); // else the event stream brings it
+  } else if (r) {
+    toast('No changes since the last read', 'info', 3000);
+  }
+}
+
+// ───────────── live updates ─────────────
+// The server pushes events (GET /api/events): `change` when a local review's worktree
+// moved — only the files whose diff changed are rebuilt, the rest of the page stays —
+// and `permission` prompts from a Claude Code session.
+
+function connectEvents() {
+  if (!window.EventSource) return;
+  S.events = new EventSource('/api/events');
+  S.events.onmessage = e => {
+    let ev;
+    try {
+      ev = JSON.parse(e.data);
+    } catch {
+      return;
+    }
+    if (ev.type === 'change') applyChange(ev);
+    else if (ev.type === 'permission') addPermission(ev.prompt);
+    else if (ev.type === 'permission-done') dropPermission(ev.request_id);
+    else if (ev.type === 'stopped') S.events.close();
+  };
+}
+
+// ───────────── permission prompts ─────────────
+// When review-master was opened by Claude Code, the session's tool approvals (Edit,
+// Write, Bash, …) also show here; the terminal dialog stays open too, and the first
+// answer wins.
+
+const permissionPrompts = new Map(); // request_id → prompt
+
+async function loadPermissions() {
+  let r;
+  try {
+    r = await api('GET', '/api/permissions', undefined, true);
+  } catch {
+    return;
+  }
+  for (const p of r.prompts || []) permissionPrompts.set(p.request_id, p);
+  renderPermissions();
+}
+
+function addPermission(p) {
+  if (!p || !p.request_id) return;
+  permissionPrompts.set(p.request_id, p);
+  renderPermissions();
+}
+
+function dropPermission(id) {
+  permissionPrompts.delete(id);
+  renderPermissions();
+}
+
+async function answerPermission(id, allow) {
+  try {
+    await post('/api/permission', { request_id: id, allow });
+  } catch {
+    dropPermission(id); // answered in the terminal already
+  }
+}
+
+function renderPermissions() {
+  const box = $('#permissions');
+  box.hidden = !permissionPrompts.size;
+  box.replaceChildren(...[...permissionPrompts.values()].map(p => h('div', { class: 'permission', role: 'alertdialog', 'aria-label': `Claude Code wants to use ${p.tool_name}` },
+    h('div', { class: 'permission-head' },
+      h('strong', {}, `Claude Code wants to use ${p.tool_name}`),
+      h('span', { class: 'spacer' }),
+      h('button', { class: 'icon-btn', title: 'Hide (answer in the terminal)', 'aria-label': 'Hide', onclick: () => dropPermission(p.request_id) }, '×')),
+    p.description && h('div', { class: 'permission-desc' }, p.description),
+    p.input_preview && h('pre', { class: 'permission-preview' }, p.input_preview),
+    h('div', { class: 'permission-actions' },
+      h('span', { class: 'hint' }, 'Also asked in the terminal; the first answer counts.'),
+      h('span', { class: 'spacer' }),
+      h('button', { class: 'btn small danger', onclick: () => answerPermission(p.request_id, false) }, 'Deny'),
+      h('button', { class: 'btn small primary', onclick: () => answerPermission(p.request_id, true) }, 'Allow')))));
+}
+
+async function applyChange(ev) {
+  let info;
+  try {
+    info = await api('GET', '/api/info', undefined, true);
+  } catch {
+    return;
+  }
+  const removed = new Set(ev.removed || []);
+  const touched = new Set([...(ev.changed || []), ...removed]);
+  Object.assign(S.info, { head: info.head, dirty: info.dirty, base: info.base, files: info.files, excluded: info.excluded, skipped: info.skipped });
+  renderHeader();
+  S.excluded = new Set(info.excluded || []);
+  S.allPaths = new Set([...info.files.map(f => f.path), ...S.excluded]);
+  if (S.sel && touched.has(S.sel.pane.path)) clearSel();
+  const viewerPath = S.viewer && touched.has(S.viewer.path) ? S.viewer.path : null;
+  if (viewerPath) closeViewer();
+  // Changed files start over (diff, panes, rendered Markdown); the rest keep their state.
+  for (const p of touched) {
+    const fs = S.fileCache.get(p);
+    if (fs && S.io) S.io.unobserve(fs.section);
+    S.fileCache.delete(p);
+  }
+  reconcileScope();
+  renderScope(info.files.filter(f => !S.excluded.has(f.path)));
+  for (const p of ev.changed || []) {
+    const fs = S.files.get(p);
+    if (fs) flash(fs.head);
+  }
+  if (viewerPath && !removed.has(viewerPath)) openViewer(viewerPath);
+  refreshDrafts().catch(() => {});
+  // Summary and flows written for the earlier change say so; nothing regenerates by itself.
+  if (S.summary.text && !S.summary.running) loadSummary();
+  if (S.flows.list && !S.flows.running) loadFlows();
+  const n = touched.size;
+  if (n) toast(`${plural(n, 'file')} changed on disk: ${[...touched].slice(0, 3).join(', ')}${n > 3 ? ', …' : ''}`, 'info', 3500);
 }
 
 // ───────────── engine dialog ─────────────
@@ -426,7 +539,8 @@ async function reloadChanges(btn) {
 
 function renderEngineChip() {
   const e = S.info.engine;
-  $('#engine-chip').textContent = e ? [e.kind, e.model, e.effort && `effort ${e.effort}`].filter(Boolean).join(' · ') : 'no engine';
+  const label = e && e.kind === 'session' ? 'Claude Code session' : e && e.kind;
+  $('#engine-chip').textContent = e ? [label, e.model, e.effort && `effort ${e.effort}`].filter(Boolean).join(' · ') : 'no engine';
 }
 
 function closeEngineDialog() {
@@ -723,9 +837,9 @@ async function applyEngine() {
   S.info.engine = engine;
   renderEngineChip();
   closeEngineDialog();
-  const what = [engine.kind, engine.model, engine.effort && `effort ${engine.effort}`].filter(Boolean).join(' · ');
+  const what = [engine.kind === 'session' ? 'Claude Code session' : engine.kind, engine.model, engine.effort && `effort ${engine.effort}`].filter(Boolean).join(' · ');
   if (saveError) toast(`${what} for the next turns, but not saved as the default: ${saveError}`, 'warn', 9000);
-  else toast(`${what} for the next turns, saved to ${saved}`, 'ok', 3000);
+  else toast(`${what} for the next turns${saved ? `, saved to ${saved}` : ''}`, 'ok', 3000);
 }
 
 function submittedNode() {
@@ -3606,7 +3720,7 @@ async function loadSummary() {
     renderSummary();
     return;
   }
-  Object.assign(st, { text: r.summary || null, error: null, loadFailed: false });
+  Object.assign(st, { text: r.summary || null, stale: !!r.stale, error: null, loadFailed: false });
   renderSummary();
   if (r.job != null) await runSummaryJob(r.job);
 }
@@ -3621,6 +3735,7 @@ async function runSummaryJob(job) {
       updateActivity(st.act);
     }, true);
     st.text = res.summary || st.text;
+    st.stale = false;
   } catch (e) {
     st.error = e.message === 'cancelled' ? null : e.message;
   }
@@ -3675,6 +3790,10 @@ function renderSummary() {
   if (st.running) {
     body.append(h('div', { class: 'hint' }, 'The summary is being generated — browsing works meanwhile.'), updateActivity(st.act));
   }
+  if (st.text && st.stale && !st.running) {
+    body.append(h('div', { class: 'msg outdated' }, 'Outdated: the change moved on since this summary. ',
+      h('button', { class: 'btn small', onclick: regenerateSummary }, 'Regenerate')));
+  }
   if (st.text) body.append(h('div', { class: 'md summary-text', html: md(st.text) }));
   else if (!st.running && !st.error) {
     body.append(h('div', { class: 'hint' }, 'No summary yet. ', h('button', { class: 'btn small', onclick: regenerateSummary }, 'Generate')));
@@ -3697,6 +3816,7 @@ async function loadFlows() {
   try {
     const r = await api('GET', '/api/flows', undefined, true);
     st.list = r.flows || null;
+    st.stale = !!r.stale;
     renderFlows();
     if (r.job != null) await runFlowsJob(r.job);
   } catch (e) {
@@ -3730,6 +3850,7 @@ async function runFlowsJob(job) {
     }, true);
     if (S.walk) exitWalk();
     st.list = res.flows || [];
+    st.stale = false;
   } catch (e) {
     st.error = e.message === 'cancelled' ? null : e.message;
   }
@@ -3765,6 +3886,10 @@ function renderFlows() {
     body.append(h('div', { class: 'msg error' }, `Flows failed: ${st.error} `, h('button', { class: 'btn small', onclick: generateFlows }, 'Retry')));
   }
   if (st.running) body.append(h('div', { class: 'hint' }, 'Following the change through the code — browsing works meanwhile.'), updateActivity(st.act));
+  if (st.list && st.stale && !st.running) {
+    body.append(h('div', { class: 'msg outdated' }, 'Outdated: the change moved on since these flows were mapped; steps may point at moved lines. ',
+      h('button', { class: 'btn small', onclick: generateFlows }, 'Regenerate')));
+  }
   if (!st.list && !st.running && !st.error) {
     body.append(h('div', { class: 'hint' },
       'Read the change in execution order: the requests, commands or jobs it alters, step by step through the code. ',
@@ -4298,6 +4423,8 @@ async function boot() {
   S.findings.show = loadPref(FINDINGS_SHOW_KEY, true) !== false;
   loadFlows();
   loadFindings();
+  connectEvents();
+  loadPermissions();
   const [drafts, threads] = await Promise.all([get('/api/drafts'), get('/api/threads')]);
   S.drafts = drafts || [];
   S.threads = threads || [];

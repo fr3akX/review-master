@@ -159,15 +159,45 @@ review-master --base release/2.4  # against another branch, tag or commit (its m
 Without a request for the branch, plain `review-master` does the same as `--local`.
 Untracked files come in as new files (`.gitignore` respected; at most 200).
 
-- **Reload changes** in the header re-reads the worktree after you (or an agent) edited
-  it. Drafts, chats and exclusions stay; the summary and flows are regenerated when the
-  change differs.
+- **Live**: the worktree is watched (once a second: `git status` and file times), so
+  edits by you or an agent show up by themselves — only the files whose diff changed
+  are redrawn, with a note saying which. **Reload changes** in the header re-reads at
+  once. Drafts, chats and exclusions stay; a summary or flows written for the earlier
+  state are marked outdated (with **Regenerate**) rather than regenerated on every edit.
 - **Save review** in the review drawer writes the summary and the drafts to
   `<cache dir>/review-<branch>.md`. Each comment is a
   `### [severity] title (path:line)` section, the shape `--findings` imports and the
   agent skill writes, so you can hand the file to an agent ("fix what
   `.review-master/review-my-branch.md` says") or open it in a later review. Saved
   drafts are done, like submitted ones; the drawer can copy the path or the Markdown.
+
+## Claude Code: the session that opened the review
+
+Started from Claude Code, review-master uses that very session as its engine: the
+chat, the summary and the flows go to the session (its context, model and login), and
+when you ask it in the review chat to change something, it edits the worktree under its
+own permissions — and the review shows the edit right away.
+
+```sh
+review-master --install-mcp     # registers `review-master --mcp` with Claude Code (user scope)
+claude --dangerously-load-development-channels server:review-master
+> open review-master            # the session calls the open_review tool
+```
+
+- review-master runs as the session's MCP server. Requests from the review UI reach the
+  session as [channel](https://code.claude.com/docs/en/channels-reference) events, and it
+  answers with the `reply` tool (answers that do not match the request's schema are
+  sent back). Channels are a Claude Code research preview: without the
+  `--dangerously-load-development-channels server:review-master` flag Claude Code drops
+  the events silently, and the chat says so after 45 s (`pending_requests` lets the
+  session fetch them anyway).
+- The session works one thing at a time: a request waits while it is busy.
+- Permission prompts of the session (Edit, Write, Bash, …) also show on the review page
+  with **Allow** / **Deny**; the terminal dialog stays open too, and the first answer counts.
+- `open_review` takes the same choices as the command line: the local changes (default),
+  `base`, or a pull/merge request as `target`. The engine dialog lists the session as
+  *Claude Code session*; switching to another engine works as usual (the session is never
+  saved as the default).
 
 ## Requirements
 
@@ -256,6 +286,8 @@ conversation so far.
 | `--openai-base-url` | `$OPENAI_BASE_URL` | OpenAI-compatible API root |
 | `--configure` | | interactive setup, then exit |
 | `--anthropic-login` | | Claude subscription OAuth sign-in, then exit |
+| `--install-mcp` | | register `review-master --mcp` with Claude Code, then exit |
+| `--mcp` | | run as Claude Code's MCP server (Claude Code starts it; see [Claude Code](#claude-code-the-session-that-opened-the-review)) |
 | `--update` | | install the latest release now (installer installs), then exit |
 | `--no-update` | | skip the check for a newer release (also `REVIEW_MASTER_NO_UPDATE=1`) |
 
@@ -422,14 +454,18 @@ in subgroups (`group/sub/project`) are fine.
 
 `cargo test` covers the Rust side. `tests/ui/run.sh` drives the real binary and
 web UI in headless Chrome against a demo repository, a fake `gh`, a fake `glab`, a fake
-`codex` sign-in and a fake engine — no network, nothing is posted (needs node ≥ 22 and
-Chrome; `$CHROME` overrides the macOS default path, `--keep` leaves screenshots behind).
+`codex` sign-in, a fake engine and a fake Claude Code session (`fake-claude.mjs`, which
+drives `review-master --mcp` over stdio) — no network, nothing is posted (needs node ≥ 22
+and Chrome; `$CHROME` overrides the macOS default path, `--keep` leaves screenshots behind).
 
 ## Notes
 
 - The chat engine is read-only and confined to the checkout: no shell (native
   engines), no network, symlink escapes rejected. Repository text is treated as
-  untrusted data. The UI binds to loopback.
+  untrusted data. The one exception is the Claude Code session that opened the review:
+  it edits under its own permissions. The UI binds to loopback and answers only
+  requests addressed to a `localhost` name, so a web page that resolves its own domain
+  to 127.0.0.1 cannot drive it.
 - GitHub refuses `APPROVE`/`REQUEST_CHANGES` on your own PR; the UI disables
   them there and says why.
 - Chat sessions persist under the cache dir (native engines) or the engine's

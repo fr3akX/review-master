@@ -24,6 +24,7 @@ fn status(kind: Kind, cfg: &Config) -> String {
         openai_base_url: cfg.openai_base_url.clone().or_else(|| std::env::var("OPENAI_BASE_URL").ok()).unwrap_or_else(|| openai::DEFAULT_BASE_URL.to_owned()),
         openai_api_key: None,
         timeout: std::time::Duration::from_secs(60),
+        session: None,
     };
     engine::availability(kind, &opts).note
 }
@@ -77,6 +78,8 @@ fn pick_engine(title: &str, default: Kind, cfg: &Config) -> Result<Kind, String>
 async fn setup(kind: Kind, cfg: &mut Config, model: Option<String>) -> Result<Option<String>, String> {
     match kind {
         Kind::Codex | Kind::Claude => text("Model", model.as_deref(), "the engine's own default"),
+        // Never configured: it exists only while Claude Code has a review open.
+        Kind::Session => Ok(None),
         Kind::Anthropic => {
             if !env_set("ANTHROPIC_API_KEY") && !env_set("ANTHROPIC_OAUTH_TOKEN") && !anthropic_signed_in() {
                 println!("  The built-in Claude agent needs a login (or ANTHROPIC_API_KEY in the environment).");
@@ -147,6 +150,7 @@ fn effort(kind: Kind, current: Option<String>) -> Result<Option<String>, String>
         Kind::Claude => ("low, medium, high, xhigh or max", "Claude Code's default"),
         Kind::Anthropic => ("low, medium, high, xhigh or max; current models always think, off works only before Claude 4.6", "the API's default"),
         Kind::OpenAi => ("sent as reasoning_effort, e.g. none, low, medium, high; the server checks it", "the server's default"),
+        Kind::Session => return Ok(None),
     };
     println!("  Reasoning effort: {levels}.");
     loop {

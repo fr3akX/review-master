@@ -23,7 +23,7 @@ pub fn command_for(kind: Kind, opts: &EngineOpts) -> Option<(String, Vec<String>
             let exe = std::env::current_exe().ok()?;
             Some((exe.to_string_lossy().into_owned(), vec!["--anthropic-login".into()]))
         }
-        Kind::OpenAi => None,
+        Kind::OpenAi | Kind::Session => None,
     }
 }
 

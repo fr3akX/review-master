@@ -27,9 +27,14 @@ pub enum Kind {
     Anthropic,
     #[value(name = "openai")]
     OpenAi,
+    /// The Claude Code session that opened the review (`review-master --mcp`); never a
+    /// flag or a saved choice.
+    #[value(skip)]
+    Session,
 }
 
 impl Kind {
+    /// The engines review-master can start by itself (not [`Kind::Session`]).
     pub const ALL: [Kind; 4] = [Kind::Codex, Kind::Claude, Kind::Anthropic, Kind::OpenAi];
 
     /// Identifier used in flags, cache keys and the API.
@@ -39,6 +44,7 @@ impl Kind {
             Kind::Claude => "claude",
             Kind::Anthropic => "anthropic",
             Kind::OpenAi => "openai",
+            Kind::Session => "session",
         }
     }
 
@@ -48,6 +54,7 @@ impl Kind {
             Kind::Claude => "Claude Code CLI (claude -p)",
             Kind::Anthropic => "built-in agent: Claude subscription or Anthropic API key",
             Kind::OpenAi => "built-in agent: OpenAI-compatible server (OpenAI, OpenRouter, llama.cpp, vLLM, Ollama, …)",
+            Kind::Session => "Claude Code: the session that opened this review (it can also change the code when asked)",
         }
     }
 
@@ -58,6 +65,8 @@ impl Kind {
             Kind::Codex => &["minimal", "low", "medium", "high", "xhigh"],
             Kind::Claude | Kind::Anthropic => &["low", "medium", "high", "xhigh", "max"],
             Kind::OpenAi => &["none", "minimal", "low", "medium", "high"],
+            // The session runs on its own settings.
+            Kind::Session => &[],
         }
     }
 }
@@ -89,6 +98,8 @@ pub struct EngineOpts {
     pub openai_api_key: Option<String>,
     /// Limit for one turn.
     pub timeout: Duration,
+    /// The Claude Code session, when it opened the review.
+    pub session: Option<Arc<crate::mcp::Link>>,
 }
 
 /// Start an engine over the checkout at `root`.
@@ -111,6 +122,7 @@ pub async fn start(kind: Kind, model: Option<String>, o: &EngineOpts, root: &Pat
             let cfg = crate::openai::OpenAiConfig { base_url: o.openai_base_url.clone(), api_key: o.openai_api_key.clone(), model, timeout };
             Engine::OpenAi(Arc::new(OpenAi::start(root, cache_dir, cfg).await?))
         }
+        Kind::Session => Engine::Session(o.session.clone().ok_or("the Claude Code session engine exists only when Claude Code opened the review (review-master --mcp)")?),
     })
 }
 
@@ -137,6 +149,8 @@ pub async fn list_models(kind: Kind, current: &Engine, o: &EngineOpts, root: &Pa
             let only = ids.len() == 1;
             Ok(ids.iter().map(|id| ModelInfo::plain(id, None, only)).collect())
         }
+        // The session's model is its own.
+        Kind::Session => Ok(Vec::new()),
     }
 }
 
@@ -193,6 +207,8 @@ pub fn availability(kind: Kind, o: &EngineOpts) -> Availability {
         Kind::Anthropic if crate::anthropic_auth::credentials_path().is_ok_and(|p| p.is_file()) => (true, "signed in".to_owned(), true),
         Kind::Anthropic => (false, "not signed in".to_owned(), true),
         Kind::OpenAi => (true, format!("server {}", o.openai_base_url), false),
+        Kind::Session if o.session.is_some() => (true, "connected".to_owned(), false),
+        Kind::Session => (false, "only when Claude Code opens the review (review-master --mcp)".to_owned(), false),
     };
     Availability { ready, note, can_login }
 }
@@ -211,6 +227,7 @@ pub enum Engine {
     Claude(Arc<Claude>),
     Anthropic(Arc<Anthropic>),
     OpenAi(Arc<OpenAi>),
+    Session(Arc<crate::mcp::Link>),
 }
 
 impl Engine {
@@ -220,6 +237,7 @@ impl Engine {
             Engine::Claude(_) => Kind::Claude,
             Engine::Anthropic(_) => Kind::Anthropic,
             Engine::OpenAi(_) => Kind::OpenAi,
+            Engine::Session(_) => Kind::Session,
         }
     }
 
@@ -229,6 +247,7 @@ impl Engine {
             Engine::Claude(c) => c.model(),
             Engine::Anthropic(c) => c.model(),
             Engine::OpenAi(c) => c.model(),
+            Engine::Session(_) => None,
         }
     }
 
@@ -245,6 +264,7 @@ impl Engine {
         }
         match self {
             Engine::Anthropic(c) => c.check_effort(effort),
+            Engine::Session(_) => Err("the Claude Code session keeps its own effort".into()),
             _ => Ok(()),
         }
     }
@@ -256,6 +276,8 @@ impl Engine {
             Engine::Claude(c) => c.start_session(name),
             Engine::Anthropic(c) => c.start_session(name),
             Engine::OpenAi(c) => c.start_session(name),
+            // One conversation: the session's own. The name labels the requests.
+            Engine::Session(_) => Ok(name.to_owned()),
         }
     }
 
@@ -269,6 +291,7 @@ impl Engine {
             Engine::Claude(c) => c.fork(parent, name),
             Engine::Anthropic(c) => c.fork(parent, name),
             Engine::OpenAi(c) => c.fork(parent, name),
+            Engine::Session(_) => Ok(name.to_owned()),
         }
     }
 
@@ -281,6 +304,7 @@ impl Engine {
             Engine::Claude(c) => c.delete_session(id),
             Engine::Anthropic(c) => c.delete_session(id),
             Engine::OpenAi(c) => c.delete_session(id),
+            Engine::Session(_) => Ok(()),
         }
     }
 
@@ -300,6 +324,15 @@ impl Engine {
             Engine::Claude(c) => c.turn(session, prompt, schema, effort, cancel, progress).await?,
             Engine::Anthropic(c) => c.turn(session, prompt, schema, effort, cancel, progress).await?,
             Engine::OpenAi(c) => c.turn(session, prompt, schema, effort, cancel, progress).await?,
+            Engine::Session(link) => {
+                // chat, summary or flows: what the answer schema asks for.
+                let kind = match schema["required"][0].as_str() {
+                    Some("answer") | None => "chat",
+                    Some(other) => other,
+                };
+                let answer = link.turn(kind, session, prompt, schema, cancel, progress).await?;
+                Outcome { answer, commands: 0, input_tokens: 0, cached_input_tokens: 0, output_tokens: 0 }
+            }
         };
         let answer = T::deserialize(&out.answer).map_err(|e| {
             format!("{} answer does not match the schema ({e}): {}", self.kind().id(), one_line(&out.answer.to_string(), 400))

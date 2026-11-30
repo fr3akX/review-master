@@ -1,0 +1,47 @@
+// review-master opened by a (fake) Claude Code session: the session answers chat,
+// summary and flows; a requested fix edits the worktree and shows live; permission
+// prompts are answered from the page.
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+let fails = 0;
+const check = (name, ok, extra = '') => { if (!ok) fails++; console.log(ok ? 'ok  ' : 'FAIL', name, ok ? '' : extra); };
+export default async page => {
+  const q = (fn, ...a) => page.eval(fn, ...a);
+  const harness = () => readFileSync(join(dirname(process.env.FAKE_GH_OUT), 'harness.log'), 'utf8');
+  await page.waitFor(() => document.querySelectorAll('section.file').length >= 8);
+  check('opened by the session, which declared the channel', harness().includes('initialized {"claude/channel":{},"claude/channel/permission":{}}') && /open review-master is open at http/.test(harness()), harness());
+  check('the session is the engine', await q(() => document.querySelector('#engine-chip').textContent === 'Claude Code session'));
+  await page.waitFor(() => document.querySelector('#summary-card .summary-text'), 8000);
+  check('summary written by the session', await q(() => document.querySelector('#summary-card .summary-text').textContent.includes('Session summary')));
+
+  const ask = async text => {
+    const before = await q(() => document.querySelectorAll('.msg.assistant').length);
+    await q(t => { const ta = document.querySelector('#chat-input'); ta.value = t; ta.dispatchEvent(new Event('input')); document.querySelector('#chat-send').click(); }, text);
+    await page.waitFor(n => document.querySelectorAll('.msg.assistant').length > n, 10000, before);
+    return q(() => [...document.querySelectorAll('.msg.assistant')].pop().textContent);
+  };
+  await page.key('c');
+  await page.waitFor(() => document.querySelector('#chat-input'));
+  const answer = await ask('What does the cache count?');
+  check('chat answered by the session', answer.includes('Session answer'), answer);
+  check('a reply in the wrong shape was refused, then the right one taken', harness().includes('tool-error reply: the answer does not match the schema'), harness());
+
+  // A fix: the session edits the worktree; the page shows it without reloading.
+  await q(() => { window.__samePage = true; });
+  const fixed = await ask('Please fix the clamp');
+  check('the session says what it changed', fixed.includes('Changed src/math.js:13'), fixed);
+  await page.waitFor(() => [...document.querySelectorAll('.toast')].some(t => t.textContent.includes('changed on disk')), 6000);
+  check('the edit shows live', await q(() => window.__samePage === true) && await q(() => fetch('/api/diff?path=src/math.js').then(r => r.json()).then(d => JSON.stringify(d).includes('export const fixed'))));
+  await page.waitFor(() => document.querySelector('#summary-card .msg.outdated'), 6000);
+  check('the summary is marked outdated, not regenerated', harness().split('\n').filter(l => l.startsWith('event summary')).length === 1);
+
+  // A permission prompt from the session, answered on the page.
+  await q(t => { const ta = document.querySelector('#chat-input'); ta.value = t; ta.dispatchEvent(new Event('input')); document.querySelector('#chat-send').click(); }, 'This needs permission');
+  await page.waitFor(() => document.querySelector('.permission'), 8000);
+  check('the permission prompt shows on the page', await q(() => document.querySelector('.permission').textContent.includes('Claude Code wants to use Edit') && document.querySelector('.permission-preview').textContent.includes('src/math.js')));
+  await page.shot('harness');
+  await q(() => [...document.querySelectorAll('.permission .btn')].find(b => b.textContent === 'Allow').click());
+  await page.waitFor(() => !document.querySelector('.permission') && [...document.querySelectorAll('.msg.assistant')].pop().textContent.includes('answered: allow'), 8000);
+  check('Allow reaches the session', harness().includes('verdict fkexy allow'), harness());
+  if (fails) throw new Error(fails + ' failed');
+};
