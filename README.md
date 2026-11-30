@@ -1,10 +1,16 @@
 # review-master
 
 Code review for humans, with an LLM to help you understand the change. Point it
-at a GitHub pull request, a GitLab merge request (gitlab.com or self-hosted), or
-just a worktree path — the open request is resolved from the branch, its upstream,
-or the head commit — and it opens a local web UI:
+at a GitHub pull request, a GitLab merge request (gitlab.com or self-hosted), a
+worktree path — the open request is resolved from the branch, its upstream, or the
+head commit — or just at your **local changes**, and it opens a local web UI:
 
+- **review local changes** before there is a request — commits, staged and unstaged
+  edits, untracked files; edits on disk show up live, and the review is saved as
+  Markdown an agent can act on (see [Local changes](#local-changes));
+- **started from Claude Code, the session itself is the LLM**: ask in the review chat
+  for a change and watch the edit appear in the diff; its permission prompts can be
+  answered on the page (see [Claude Code](#claude-code-the-session-that-opened-the-review));
 - a generated **PR summary** (why the change, things to note, change outline
   with clickable citations) appears at the top while you browse — cached per
   head commit, regenerate on demand;
@@ -27,8 +33,14 @@ or the head commit — and it opens a local web UI:
 - see the **review comments already on the PR** inline, replies threaded,
   outdated ones flagged — reply in a thread (posted right away), or ask the
   LLM whether a comment has a point;
-- **keyboard-driven**: `j`/`k` files, `n`/`p` changes, `v` viewed, `/` filter,
-  `]`/`[` flow steps, `Alt+←`/`→` back and forward through jumps, `?` for the full list;
+- **keyboard-driven**: `j`/`k` files, `n`/`p` changes, `v` viewed, `m` rendered/diff
+  Markdown, `/` filter, `c` chat, `r` review, `f` findings, `]`/`[` flow steps,
+  `Alt+←`/`→` back and forward through jumps, `?` for the full list;
+- changed **Markdown renders** GitHub-style, Mermaid diagrams included, with changed
+  blocks marked; one click back to the line diff (see [Markdown files](#markdown-files));
+- **switch engine, model and reasoning effort** from the header while you review, and
+  sign in to Codex, Claude Code or Anthropic there (see
+  [Switching engines](#switching-engines-while-you-review));
 - **fold `#[cfg(test)]` modules** in diffs and the file viewer — boundaries come
   from rust-analyzer's symbol tree (text scanning only as fallback); test-only
   hunks collapse to one bar, folds remember their state per PR;
@@ -58,7 +70,8 @@ The tool never writes reviews for you; it explains, you judge.
 
 The LLM side runs in the mold of [cxplr](../cxplr): Codex app-server, Claude
 Code, a native Anthropic Messages client, or any OpenAI-compatible model, with
-read-only repository-confined tools.
+read-only repository-confined tools — or the Claude Code session that started
+review-master, which works under its own permissions.
 
 ```sh
 review-master 176                                  # PR #176 (or MR !176) of this checkout's origin → browser
@@ -67,6 +80,8 @@ review-master https://github.com/o/r/pull/7
 review-master https://gitlab.example.com/group/project/-/merge_requests/12
 review-master group/sub/project!12                 # GitLab merge request
 review-master                                      # no request: review this worktree vs the default branch
+review-master --local                              # local changes even when the branch has a request
+review-master --base HEAD                          # only what is not committed yet
 ```
 
 ## Install
@@ -115,7 +130,10 @@ git tag v0.2.0 && git push origin main v0.2.0
 
 The tag triggers builds for the four targets and a GitHub release with the
 archives, checksums and `review-master-installer.sh`. After changing
-`dist-workspace.toml`, run `dist generate` to update the workflow.
+`dist-workspace.toml`, run `dist generate` to update the workflow. A job that fails
+for GitHub's reasons — "The job was not acquired by Runner" (macOS arm64 runners are
+scarce) or an artifact upload error — only needs `gh run rerun <run id> --failed`;
+the release is published once every build is in.
 
 ## What a run does
 
@@ -201,14 +219,17 @@ claude --dangerously-load-development-channels server:review-master
 
 ## Requirements
 
-- `git`, and the forge's CLI, logged in: `gh` (GitHub CLI) or `glab` (GitLab CLI,
-  `glab auth login --hostname <your GitLab>` for self-hosted instances).
+- `git`; for pull/merge requests also the forge's CLI, logged in: `gh` (GitHub CLI)
+  or `glab` (GitLab CLI, `glab auth login --hostname <your GitLab>` for self-hosted
+  instances). Local changes need neither.
 - One engine for the chat:
   - `codex` on `PATH` with `codex app-server` (default), or
   - `claude` (Claude Code) on `PATH` for `--engine claude`, or
   - an Anthropic API key / Claude subscription OAuth login for
     `--engine anthropic` (`review-master --anthropic-login`), or
-  - an OpenAI-compatible server with tool calling for `--engine openai`.
+  - an OpenAI-compatible server with tool calling for `--engine openai`, or
+  - the Claude Code session that started review-master (`--mcp`, see
+    [Claude Code](#claude-code-the-session-that-opened-the-review)).
 
 `review-master --configure` picks and checks the engine, model and reasoning effort interactively
 and saves them to `~/.config/review-master/config.toml`; the first interactive
@@ -282,7 +303,7 @@ conversation so far.
 | `--skill` | | print the agent skill (SKILL.md), then exit |
 | `--exclude GLOB` | | drop files from the reviewed diff (repeatable, e.g. `--exclude '*.lock'`) |
 | `--timeout-mins` | 20 | time limit per chat turn |
-| `--cache-dir` | `.review-master` in the checkout | chat sessions and drafts |
+| `--cache-dir` | `.review-master` in the checkout | chat sessions, drafts, saved local reviews |
 | `--openai-base-url` | `$OPENAI_BASE_URL` | OpenAI-compatible API root |
 | `--configure` | | interactive setup, then exit |
 | `--anthropic-login` | | Claude subscription OAuth sign-in, then exit |
@@ -370,7 +391,8 @@ command, event or job — whose behavior the change adds or alters, each as 3–
 from the entry point to the outcome. Every step is a line range at the PR head with
 what the code does there and what the PR changes at that step; ranges are checked
 against the files (made-up ones are flagged), and steps that touch added or removed
-lines are marked ●. The result is cached per head commit; ↻ regenerates it.
+lines are marked ●. The result is cached per head commit (for local changes: per state
+of the change; after an edit it is marked outdated); ↻ regenerates it.
 
 **▶ Walk** (or a step in the list) starts the walkthrough: the step's lines are
 highlighted in the file's diff, or in the file viewer when they are outside it, with a
@@ -473,6 +495,6 @@ and Chrome; `$CHROME` overrides the macOS default path, `--keep` leaves screensh
   `review-master: chat path:line`; follow-ups continue their session. The
   conversation list itself is kept in the cache dir, so it is back after a
   restart; delete a conversation from the chat drawer.
-- Viewed marks, panel widths and fold choices live in the browser's
-  localStorage; drafts, conversations, scope, the summary, flows and imported
-  findings in the cache dir.
+- Viewed marks, panel widths, fold and Rendered/Diff choices live in the browser's
+  localStorage; drafts, conversations, scope, the summary, flows, imported findings
+  and saved local reviews (`review-<branch>.md`) in the cache dir.
