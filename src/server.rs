@@ -1616,7 +1616,7 @@ async fn refresh(State(st): State<Arc<AppState>>) -> ApiResult {
     let read = tokio::task::spawn_blocking(move || st2.reread()).await.map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     match read.map_err(|e| fail(StatusCode::CONFLICT, e))? {
         Some(event) => {
-            let _ = st.events.send(event.clone());
+            announce_change(&st, &event).await;
             Ok(Json(json!({ "changed": true, "event": event })))
         }
         None => Ok(Json(json!({ "changed": false }))),
@@ -1641,9 +1641,17 @@ async fn watch_worktree(st: Arc<AppState>) {
         last = now;
         let st2 = st.clone();
         if let Ok(Ok(Some(event))) = tokio::task::spawn_blocking(move || st2.reread()).await {
-            let _ = st.events.send(event);
+            announce_change(&st, &event).await;
         }
     }
+}
+
+/// The change moved: open pages redraw the files, language servers re-read them (else
+/// they answer from the old text: definitions and references at old positions).
+async fn announce_change(st: &AppState, event: &Value) {
+    let _ = st.events.send(event.clone());
+    let paths: Vec<String> = ["changed", "removed"].iter().flat_map(|k| event[*k].as_array().into_iter().flatten()).filter_map(|p| p.as_str().map(str::to_owned)).collect();
+    st.lsp.files_changed(&paths).await;
 }
 
 // ---- summary ----------------------------------------------------------------

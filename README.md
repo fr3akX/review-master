@@ -370,6 +370,11 @@ reviewed checkout:
 disables it, `--no-lsp` disables all. Language servers can run project tooling; use
 `--no-lsp` on repositories you do not trust.
 
+Servers follow edits made while you review (local changes): a file is re-sent to its
+server whenever it differs from what the server last saw, and changed files are
+announced to it (`workspace/didChangeWatchedFiles`), so definitions and references
+point at the code as it is now.
+
 ### Scala
 
 Install Metals with [coursier](https://get-coursier.io) (needs a JDK): `cs install metals`.

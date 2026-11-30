@@ -516,6 +516,7 @@ async function applyChange(ev) {
     const fs = S.fileCache.get(p);
     if (fs && S.io) S.io.unobserve(fs.section);
     S.fileCache.delete(p);
+    S.foldCache.delete(p); // #[cfg(test)] ranges moved with the edit
   }
   reconcileScope();
   renderScope(info.files.filter(f => !S.excluded.has(f.path)));

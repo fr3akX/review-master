@@ -171,12 +171,20 @@ type Shared<T> = Arc<Mutex<T>>;
 type Pending = Shared<HashMap<i64, oneshot::Sender<Result<Value, String>>>>;
 type Stdin = Arc<tokio::sync::Mutex<ChildStdin>>;
 
+/// What the server was last told an open document holds.
+struct OpenDoc {
+    version: i64,
+    hash: u64,
+}
+
 struct Server {
     command: String,
     stdin: Stdin,
     pending: Pending,
     next_id: AtomicI64,
-    opened: Mutex<HashSet<String>>,
+    /// Documents opened in the server, by URI. Servers answer from these copies, not
+    /// the disk, so they are kept in step with it.
+    opened: Mutex<HashMap<String, OpenDoc>>,
     /// Active `$/progress` tokens (indexing, analysis).
     progress: Shared<HashSet<String>>,
     exited: Shared<Option<String>>,
@@ -221,6 +229,58 @@ impl Server {
     async fn notify(&self, method: &str, params: Value) -> Result<(), String> {
         let msg = json!({ "jsonrpc": "2.0", "method": method, "params": params });
         write_message(&self.stdin, &msg).await.map_err(|e| format!("{}: {e}", self.command))
+    }
+
+    /// Bring the server's copy of `full` in line with the disk: open it the first time,
+    /// send the whole new text when the file changed since (an edit while reviewing),
+    /// close it when it is gone. Without this the server keeps answering — definitions,
+    /// references — from the text it saw first.
+    async fn sync(&self, full: &Path, uri: &str, language_id: &str) -> Result<(), String> {
+        let text = match fs::read_to_string(full) {
+            Ok(text) => Some(text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(format!("{}: {e}", full.display())),
+        };
+        let hash = text.as_deref().map(|t| xxhash_rust::xxh64::xxh64(t.as_bytes(), 0));
+        enum Step {
+            Open,
+            Change(i64),
+            Close,
+            Same,
+        }
+        let step = {
+            let mut docs = self.opened.lock().unwrap();
+            match (docs.get_mut(uri), hash) {
+                (None, Some(hash)) => {
+                    docs.insert(uri.to_owned(), OpenDoc { version: 1, hash });
+                    Step::Open
+                }
+                (Some(doc), Some(hash)) if doc.hash != hash => {
+                    doc.version += 1;
+                    doc.hash = hash;
+                    Step::Change(doc.version)
+                }
+                (Some(_), None) => {
+                    docs.remove(uri);
+                    Step::Close
+                }
+                (None, None) => return Err(format!("{} no longer exists", full.display())),
+                (Some(_), Some(_)) => Step::Same,
+            }
+        };
+        let text = text.unwrap_or_default();
+        match step {
+            Step::Open => {
+                let doc = json!({ "uri": uri, "languageId": language_id, "version": 1, "text": text });
+                self.notify("textDocument/didOpen", json!({ "textDocument": doc })).await
+            }
+            Step::Change(version) => {
+                let params = json!({ "textDocument": { "uri": uri, "version": version }, "contentChanges": [{ "text": text }] });
+                self.notify("textDocument/didChange", params).await
+            }
+            Step::Close => self.notify("textDocument/didClose", json!({ "textDocument": { "uri": uri } })).await,
+            Step::Same => Ok(()),
+        }
     }
 }
 
@@ -598,7 +658,7 @@ impl Lsp {
                     "documentSymbol": { "hierarchicalDocumentSymbolSupport": true }
                 },
                 "window": { "workDoneProgress": true },
-                "workspace": { "configuration": true, "workspaceFolders": true }
+                "workspace": { "configuration": true, "workspaceFolders": true, "didChangeWatchedFiles": { "dynamicRegistration": false } }
             }
         });
         let init = server
@@ -631,13 +691,38 @@ impl Lsp {
         let (lang, language_id) = language_of(rel).ok_or("no language server for this file type")?;
         let server = self.server(lang).await?;
         let uri = path_to_uri(full);
-        let first = server.opened.lock().unwrap().insert(uri.clone());
-        if first {
-            let text = fs::read_to_string(full).map_err(|e| format!("{rel}: {e}"))?;
-            let doc = json!({ "uri": uri, "languageId": language_id, "version": 1, "text": text });
-            server.notify("textDocument/didOpen", json!({ "textDocument": doc })).await?;
-        }
+        server.sync(full, &uri, language_id).await.map_err(|e| format!("{rel}: {e}"))?;
         Ok((server, uri))
+    }
+
+    /// Files of the checkout changed on disk (`paths` relative to it): every running
+    /// server hears about them (`workspace/didChangeWatchedFiles`, for files it reads
+    /// from disk), and documents it has open are re-sent.
+    pub async fn files_changed(&self, paths: &[String]) {
+        if paths.is_empty() {
+            return;
+        }
+        let slots: Vec<Slot> = self.slots.lock().unwrap().values().cloned().collect();
+        let running = slots.iter().filter_map(|s| s.get().and_then(|r| r.as_ref().ok()).cloned());
+        for server in running.filter(|s| s.exit_reason().is_none()) {
+            let changes: Vec<Value> = paths
+                .iter()
+                .map(|p| {
+                    let full = self.root.join(p);
+                    // 2: changed, 3: deleted
+                    json!({ "uri": path_to_uri(&full), "type": if full.exists() { 2 } else { 3 } })
+                })
+                .collect();
+            let _ = server.notify("workspace/didChangeWatchedFiles", json!({ "changes": changes })).await;
+            for p in paths {
+                let full = self.root.join(p);
+                let uri = path_to_uri(&full);
+                let open = server.opened.lock().unwrap().contains_key(&uri);
+                if let (true, Some((_, language_id))) = (open, language_of(p)) {
+                    let _ = server.sync(&full, &uri, language_id).await;
+                }
+            }
+        }
     }
 
     fn position(uri: &str, line: u64, character: u64) -> Value {
@@ -778,5 +863,93 @@ mod tests {
         assert_eq!(message_choice(&tool, true), json!({ "title": "mill" }));
         let other = json!({ "message": "Upgrade to Scala 3?", "actions": [{ "title": "Yes" }] });
         assert_eq!(message_choice(&other, true), Value::Null);
+    }
+
+    const FAKE_SERVER: &str = r#"
+import json, sys
+log = open(sys.argv[1], 'a')
+inp, out = sys.stdin.buffer, sys.stdout.buffer
+while True:
+    line = inp.readline()
+    if not line:
+        break
+    length = 0
+    while line.strip():
+        if line.lower().startswith(b'content-length:'):
+            length = int(line.split(b':')[1])
+        line = inp.readline()
+    msg = json.loads(inp.read(length))
+    m, p = msg.get('method'), msg.get('params') or {}
+    doc = p.get('textDocument') or {}
+    rec = {'method': m, 'file': doc.get('uri', '').rsplit('/', 1)[-1]}
+    if m == 'textDocument/didOpen':
+        rec.update(version=doc['version'], text=doc['text'])
+    elif m == 'textDocument/didChange':
+        rec.update(version=doc['version'], text=p['contentChanges'][0]['text'])
+    elif m == 'workspace/didChangeWatchedFiles':
+        rec['changes'] = [[c['uri'].rsplit('/', 1)[-1], c['type']] for c in p['changes']]
+    log.write(json.dumps(rec) + '\n')
+    log.flush()
+    if 'id' in msg and m:
+        body = json.dumps({'jsonrpc': '2.0', 'id': msg['id'], 'result': {'capabilities': {}} if m == 'initialize' else None}).encode()
+        out.write(b'Content-Length: %d\r\n\r\n' % len(body) + body)
+        out.flush()
+"#;
+
+    #[tokio::test]
+    async fn servers_hear_about_edits_to_open_documents_and_to_files_on_disk() {
+        if std::process::Command::new("python3").arg("--version").output().is_err() {
+            return; // the fake server is a Python script
+        }
+        let root = std::env::temp_dir().join(format!("rm-lsp-sync-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let (fake, log) = (root.join("fake.py"), root.join("lsp.log"));
+        fs::write(&fake, FAKE_SERVER).unwrap();
+        let a = root.join("a.py");
+        fs::write(&a, "x = 1\n").unwrap();
+        let lsp = Lsp::new(&root, true, &[("python".into(), format!("python3 {} {}", fake.display(), log.display()))], false);
+        // Notifications other than document sync (initialized, …) are not what this is about.
+        let sync = || -> Vec<Value> {
+            fs::read_to_string(&log).unwrap_or_default().lines().map(|l| serde_json::from_str::<Value>(l).unwrap())
+                .filter(|r| r["method"].as_str().is_some_and(|m| m.starts_with("textDocument/did") || m == "workspace/didChangeWatchedFiles"))
+                .collect()
+        };
+        let wait_for = |n: usize| async move {
+            for _ in 0..100 {
+                if sync().len() >= n {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+
+        lsp.references(&a, "a.py", 1, 0).await.unwrap();
+        fs::write(&a, "x = 2\n").unwrap(); // edited while reviewing
+        lsp.references(&a, "a.py", 1, 0).await.unwrap();
+        lsp.references(&a, "a.py", 1, 0).await.unwrap(); // unchanged: nothing to send
+        assert_eq!(sync(), [
+            json!({ "method": "textDocument/didOpen", "file": "a.py", "version": 1, "text": "x = 1\n" }),
+            json!({ "method": "textDocument/didChange", "file": "a.py", "version": 2, "text": "x = 2\n" }),
+        ]);
+
+        fs::write(&a, "x = 3\n").unwrap();
+        fs::write(root.join("b.py"), "y = 1\n").unwrap();
+        lsp.files_changed(&["a.py".into(), "b.py".into()]).await;
+        wait_for(4).await;
+        assert_eq!(sync()[2..], [
+            json!({ "method": "workspace/didChangeWatchedFiles", "file": "", "changes": [["a.py", 2], ["b.py", 2]] }),
+            json!({ "method": "textDocument/didChange", "file": "a.py", "version": 3, "text": "x = 3\n" }),
+        ]);
+
+        fs::remove_file(&a).unwrap();
+        lsp.files_changed(&["a.py".into()]).await;
+        wait_for(6).await;
+        assert_eq!(sync()[4..], [
+            json!({ "method": "workspace/didChangeWatchedFiles", "file": "", "changes": [["a.py", 3]] }),
+            json!({ "method": "textDocument/didClose", "file": "a.py" }),
+        ]);
+        drop(lsp);
+        let _ = fs::remove_dir_all(&root);
     }
 }
