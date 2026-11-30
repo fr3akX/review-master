@@ -58,12 +58,17 @@ git -C "$WORK/demo" remote remove origin
 start_server local;                            suite suite-local;           exited
 git -C "$WORK/demo" remote add origin https://gitlab.example.com/acme/demo.git
 start_server gitlab;                           suite suite-gitlab;          stop_server
-# review-master started by a (fake) Claude Code session as its MCP server
-(cd "$WORK/demo" && exec node "$HERE/fake-claude.mjs" "$ROOT/target/debug/review-master" "$WORK/demo" \
-  --no-open --no-lsp --port "$UI_PORT" --cache-dir "$WORK/cache-harness") > "$WORK/server.log" 2>&1 &
-SERVER=$!
-for _ in $(seq 100); do curl -fs "http://127.0.0.1:$UI_PORT/api/info" > /dev/null && break; sleep 0.1; done
-suite suite-harness; stop_server
+# review-master started by a (fake) Claude Code session as its MCP server: once with
+# channels, once serving through wait_for_requests (channels off for the organization)
+harness() { # <mode: channel|wait>
+  (cd "$WORK/demo" && FAKE_CLAUDE_MODE=$1 exec node "$HERE/fake-claude.mjs" "$ROOT/target/debug/review-master" "$WORK/demo" \
+    --no-open --no-lsp --port "$UI_PORT" --cache-dir "$WORK/cache-harness-$1") > "$WORK/server.log" 2>&1 &
+  SERVER=$!
+  for _ in $(seq 100); do curl -fs "http://127.0.0.1:$UI_PORT/api/info" > /dev/null && break; sleep 0.1; done
+  FAKE_CLAUDE_MODE=$1 suite suite-harness; stop_server
+}
+harness channel
+harness wait
 
 [ $FAILED -eq 0 ] && echo "UI tests passed" || echo "UI tests FAILED"
 exit $FAILED

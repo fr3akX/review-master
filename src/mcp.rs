@@ -1,15 +1,17 @@
 //! Claude Code integration. `review-master --mcp` is an MCP server that Claude Code
 //! starts for a session (stdio). The session opens a review with the `open_review`
 //! tool; from then on that same session is review-master's engine: chat questions,
-//! summaries and flows reach it as channel events (`notifications/claude/channel`,
-//! a Claude Code extension), and it answers with the `reply` tool. When the reviewer
-//! asks for a change, the session edits the worktree itself, under its own
-//! permissions; review-master shows the edit live. Permission prompts are relayed to
-//! the review page, so they can be answered there as well as in the terminal.
+//! summaries and flows are requests it answers with the `reply` tool. When the
+//! reviewer asks for a change, the session edits the worktree itself, under its own
+//! permissions; review-master shows the edit live.
 //!
-//! Channels are a Claude Code research preview: the session must be started with
-//! `claude --dangerously-load-development-channels server:review-master`. Without it
-//! Claude Code drops the events silently; `pending_requests` is the way round.
+//! Requests reach the session two ways. `wait_for_requests` blocks until there is one
+//! (Claude Code lets a tool call run for hours), so a session that loops on it serves
+//! the review with nothing else needed. Where channels are allowed (a Claude Code
+//! research preview, `claude --dangerously-load-development-channels
+//! server:review-master`; organizations can switch them off), each request is also
+//! pushed as a channel event (`notifications/claude/channel`), which reaches a session
+//! that is not waiting, and its permission prompts are relayed to the review page.
 
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -26,14 +28,18 @@ const PICKUP_HINT_AFTER: Duration = Duration::from_secs(45);
 
 const INSTRUCTIONS: &str = "\
 review-master is the user's code-review UI in the browser. Open a review with `open_review` \
-(by default the local changes of the current repository; or a pull/merge request). While it is \
-open, the reviewer's questions and requests arrive as <channel source=\"review-master\" \
-request_id=\"…\" kind=\"…\"> messages. Answer each one with the `reply` tool, passing its \
-request_id: `answer` (Markdown) for kind=chat, `result` (a JSON object matching the schema the \
-message gives) for other kinds. If the reviewer asks you to change code, make the change in the \
-repository (review-master shows edits live), then reply with what you changed. For long work, \
-`progress` shows a line in the review UI. If messages seem missing, `pending_requests` lists \
-what is waiting.";
+(by default the local changes of the current repository; or a pull/merge request). Then serve it: \
+call `wait_for_requests`, which returns the reviewer's next questions and requests; answer each with \
+the `reply` tool, passing its request_id: `answer` (Markdown) for kind=chat, `result` (a JSON object \
+matching the schema the request gives) for other kinds. Then call `wait_for_requests` again, until it \
+says the review closed or the user interrupts. Requests may also arrive as <channel \
+source=\"review-master\" request_id=\"…\"> messages; answer each request_id once. If the reviewer \
+asks you to change code, make the change in the repository (review-master shows edits live), then \
+reply with what you changed. For long work, `progress` shows a line in the review UI.";
+
+/// How long one `wait_for_requests` call waits by default, and at most.
+const WAIT_DEFAULT: Duration = Duration::from_secs(3600);
+const WAIT_MAX: Duration = Duration::from_secs(6 * 3600);
 
 /// The answer a session request is waiting for.
 struct Pending {
@@ -43,6 +49,8 @@ struct Pending {
     schema: Value,
     answer: Option<oneshot::Sender<Value>>,
     progress: mpsc::UnboundedSender<String>,
+    /// Handed out by `wait_for_requests` already.
+    delivered: bool,
 }
 
 /// The connection to the Claude Code session: requests out, answers and permission
@@ -56,6 +64,11 @@ pub struct Link {
     /// The open review's page events, for permission prompts.
     events: Mutex<Option<broadcast::Sender<Value>>>,
     timeout: Duration,
+    /// Wakes `wait_for_requests`: a request came in, or the review closed.
+    arrived: Notify,
+    /// Which review is open: its number, 0 when none.
+    review: AtomicU64,
+    reviews: AtomicU64,
 }
 
 impl std::fmt::Debug for Link {
@@ -70,7 +83,32 @@ fn notification(method: &str, params: Value) -> Value {
 
 impl Link {
     pub fn new(out: mpsc::UnboundedSender<Value>, timeout: Duration) -> Link {
-        Link { out, pending: Mutex::default(), next: AtomicU64::new(1), permissions: Mutex::default(), events: Mutex::new(None), timeout }
+        Link {
+            out,
+            pending: Mutex::default(),
+            next: AtomicU64::new(1),
+            permissions: Mutex::default(),
+            events: Mutex::new(None),
+            timeout,
+            arrived: Notify::new(),
+            review: AtomicU64::new(0),
+            reviews: AtomicU64::new(0),
+        }
+    }
+
+    /// A review opened: its number, for [`Link::closed`].
+    fn opened(&self) -> u64 {
+        let n = self.reviews.fetch_add(1, Ordering::Relaxed) + 1;
+        self.review.store(n, Ordering::Relaxed);
+        self.arrived.notify_waiters();
+        n
+    }
+
+    /// Review `n` stopped serving (a newer one may have replaced it already).
+    fn closed(&self, n: u64) {
+        if self.review.compare_exchange(n, 0, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+            self.arrived.notify_waiters();
+        }
     }
 
     /// Page events of the review now open (permission prompts go there).
@@ -104,8 +142,9 @@ impl Link {
         let (progress_tx, mut progress_rx) = mpsc::unbounded_channel();
         self.pending.lock().unwrap().insert(
             id.clone(),
-            Pending { kind: kind.to_owned(), content: content.clone(), schema: schema.clone(), answer: Some(answer), progress: progress_tx },
+            Pending { kind: kind.to_owned(), content: content.clone(), schema: schema.clone(), answer: Some(answer), progress: progress_tx, delivered: false },
         );
+        self.arrived.notify_waiters();
         self.push(content, json!({ "request_id": id, "kind": kind }));
         progress("Sent to the Claude Code session".to_owned());
         let hint = tokio::time::sleep(PICKUP_HINT_AFTER);
@@ -123,8 +162,8 @@ impl Link {
                 got = &mut answered => break got.map_err(|_| "the Claude Code session went away".to_owned()),
                 _ = &mut hint, if !heard => {
                     heard = true;
-                    progress(format!("No word from Claude Code yet. It may be busy (requests wait for its turn to end), or it was started without the channel: \
-                        start it with `claude --dangerously-load-development-channels server:{SERVER_NAME}`, or ask it to call `pending_requests`."));
+                    progress("No word from Claude Code yet. It may be busy with something else, or it is not serving the review: \
+                        ask it to keep answering review-master (it calls `wait_for_requests`).".to_owned());
                 }
                 _ = cancel.notified() => break Err("cancelled".to_owned()),
                 _ = &mut limit => break Err(format!("no answer from Claude Code within {} minutes", self.timeout.as_secs() / 60)),
@@ -175,14 +214,45 @@ impl Link {
         Ok("Shown.".into())
     }
 
-    fn pending_requests(&self) -> String {
-        let pending = self.pending.lock().unwrap();
-        if pending.is_empty() {
-            return "Nothing is waiting.".into();
+    /// The `wait_for_requests` tool: requests not handed out yet, waiting up to
+    /// `timeout_seconds` for the first; says so when the review closed.
+    async fn wait_for_requests(&self, args: &Value) -> Result<String, String> {
+        let wait = args["timeout_seconds"].as_u64().map_or(WAIT_DEFAULT, Duration::from_secs).min(WAIT_MAX);
+        let deadline = tokio::time::Instant::now() + wait;
+        loop {
+            // Registered before looking, so a request arriving in between still wakes us.
+            let woken = self.arrived.notified();
+            tokio::pin!(woken);
+            woken.as_mut().enable();
+            if let Some(requests) = self.take_undelivered() {
+                return Ok(requests);
+            }
+            if self.review.load(Ordering::Relaxed) == 0 {
+                return Ok("No review is open (closed, or not opened yet): stop waiting.".into());
+            }
+            if tokio::time::timeout_at(deadline, woken).await.is_err() {
+                return Ok("Nothing yet. Call `wait_for_requests` again to keep serving the review.".into());
+            }
         }
-        let mut ids: Vec<&String> = pending.keys().collect();
-        ids.sort();
-        ids.iter().map(|id| format!("<request request_id=\"{id}\" kind=\"{}\">\n{}\n</request>", pending[*id].kind, pending[*id].content)).collect::<Vec<_>>().join("\n\n")
+    }
+
+    /// Requests no `wait_for_requests` call has handed out, oldest first, now marked.
+    fn take_undelivered(&self) -> Option<String> {
+        let mut pending = self.pending.lock().unwrap();
+        let mut fresh: Vec<(&String, &mut Pending)> = pending.iter_mut().filter(|(_, p)| !p.delivered).collect();
+        if fresh.is_empty() {
+            return None;
+        }
+        fresh.sort_by_key(|(id, _)| id[1..].parse::<u64>().unwrap_or(u64::MAX));
+        let text = fresh
+            .into_iter()
+            .map(|(id, p)| {
+                p.delivered = true;
+                format!("<request request_id=\"{id}\" kind=\"{}\">\n{}\n</request>", p.kind, p.content)
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        Some(format!("{text}\n\nAnswer each with `reply`, then call `wait_for_requests` again."))
     }
 
     /// A permission prompt Claude Code relayed: shown on the review page.
@@ -257,9 +327,12 @@ fn tools() -> Value {
             }
         },
         {
-            "name": "pending_requests",
-            "description": "List review-master requests waiting for an answer (when channel messages are not arriving).",
-            "inputSchema": { "type": "object", "properties": {} }
+            "name": "wait_for_requests",
+            "description": "Serve an open review-master: waits until the reviewer asks something in the review UI and returns the requests (each with request_id, kind and what to answer). Answer each with `reply`, then call this again. Returns early when the review closes.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "timeout_seconds": { "type": "integer", "description": "How long to wait (default 3600, at most 21600)" } }
+            }
         },
         {
             "name": "close_review",
@@ -357,7 +430,7 @@ pub async fn serve(args: crate::Args) -> Result<(), String> {
                 "open_review" => open_review(&args, input, &link, &open).await,
                 "reply" => link.reply(input),
                 "progress" => link.progress(input),
-                "pending_requests" => Ok(link.pending_requests()),
+                "wait_for_requests" => link.wait_for_requests(input).await,
                 "close_review" => Ok(match open.lock().unwrap().take() {
                     Some(state) => {
                         state.stop();
@@ -397,11 +470,16 @@ async fn open_review(args: &crate::Args, input: &Value, link: &Arc<Link>, open: 
     if !args.no_open {
         crate::open_browser(&url);
     }
-    tokio::spawn(prepared.serve());
+    let review = link.opened();
+    let serving = link.clone();
+    tokio::spawn(async move {
+        let _ = prepared.serve().await;
+        serving.closed(review);
+    });
     Ok(format!(
-        "review-master is open at {url} ({files} changed files). The reviewer's questions and requests will arrive as \
-<channel source=\"review-master\" request_id=\"…\" kind=\"…\"> messages: answer each with the `reply` tool. \
-When asked to change code, edit the files; the review shows the edits live."
+        "review-master is open at {url} ({files} changed files). Now serve it: call `wait_for_requests`, answer each \
+request it returns with the `reply` tool, then call `wait_for_requests` again, until it says the review closed. \
+When the reviewer asks for a code change, edit the files; the review shows the edits live."
     ))
 }
 
@@ -416,7 +494,7 @@ mod tests {
         assert_eq!(init["capabilities"]["experimental"], json!({ "claude/channel": {}, "claude/channel/permission": {} }));
         let listed = protocol_answer("tools/list", &Value::Null).unwrap();
         let names: Vec<&str> = listed["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names, ["open_review", "reply", "progress", "pending_requests", "close_review"]);
+        assert_eq!(names, ["open_review", "reply", "progress", "wait_for_requests", "close_review"]);
         assert!(protocol_answer("tools/call", &Value::Null).is_none());
     }
 
@@ -439,7 +517,11 @@ mod tests {
         let id = event["params"]["meta"]["request_id"].as_str().unwrap().to_owned();
         assert_eq!(event["params"]["meta"]["kind"], "summary");
         assert!(event["params"]["content"].as_str().unwrap().contains("Summarize."));
-        assert!(link.pending_requests().contains(&id));
+        link.opened();
+        let handed = link.wait_for_requests(&json!({ "timeout_seconds": 1 })).await.unwrap();
+        assert!(handed.contains(&format!("request_id=\"{id}\" kind=\"summary\"")) && handed.contains("Summarize."), "{handed}");
+        // Handed out once: the next call finds nothing new.
+        assert!(link.wait_for_requests(&json!({ "timeout_seconds": 0 })).await.unwrap().starts_with("Nothing yet"));
 
         let wrong = link.reply(&json!({ "request_id": id, "result": { "summary": 3 } })).unwrap_err();
         assert!(wrong.contains("does not match"), "{wrong}");
@@ -449,7 +531,34 @@ mod tests {
         assert_eq!(answer.unwrap(), json!({ "summary": "Adds a TTL." }));
         assert_eq!(lines, ["Sent to the Claude Code session", "reading cache.rs"]);
         assert!(link.reply(&json!({ "request_id": id, "result": {} })).unwrap_err().contains("no open request"));
-        assert_eq!(link.pending_requests(), "Nothing is waiting.");
+        assert!(link.take_undelivered().is_none() && link.pending.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_waiting_session_wakes_for_a_request_and_stops_when_the_review_closes() {
+        let (out, _sent) = mpsc::unbounded_channel();
+        let link = Arc::new(Link::new(out, Duration::from_secs(60)));
+        assert!(link.wait_for_requests(&json!({})).await.unwrap().starts_with("No review is open"));
+        let review = link.opened();
+        let wait = |link: Arc<Link>| tokio::spawn(async move { link.wait_for_requests(&json!({})).await.unwrap() });
+        let waiting = wait(link.clone());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let cancel = Arc::new(Notify::new());
+        let turn = {
+            let (link, cancel) = (link.clone(), cancel.clone());
+            tokio::spawn(async move { link.turn("chat", "chat", "Why div?", &json!({ "type": "object" }), &cancel, |_| {}).await })
+        };
+        let got = tokio::time::timeout(Duration::from_secs(5), waiting).await.expect("woken by the request").unwrap();
+        assert!(got.contains("kind=\"chat\"") && got.contains("Why div?"), "{got}");
+
+        let waiting = wait(link.clone());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        link.closed(review + 1); // an older review ending does not close the open one
+        link.closed(review);
+        let got = tokio::time::timeout(Duration::from_secs(5), waiting).await.expect("woken by the close").unwrap();
+        assert!(got.starts_with("No review is open"), "{got}");
+        cancel.notify_one();
+        assert_eq!(turn.await.unwrap().unwrap_err(), "cancelled");
     }
 
     #[tokio::test]

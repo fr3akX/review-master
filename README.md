@@ -9,8 +9,8 @@ head commit — or just at your **local changes**, and it opens a local web UI:
   edits, untracked files; edits on disk show up live, and the review is saved as
   Markdown an agent can act on (see [Local changes](#local-changes));
 - **started from Claude Code, the session itself is the LLM**: ask in the review chat
-  for a change and watch the edit appear in the diff; its permission prompts can be
-  answered on the page (see [Claude Code](#claude-code-the-session-that-opened-the-review));
+  for a change and watch the edit appear in the diff — no API key, no second agent
+  (see [Claude Code](#claude-code-the-session-that-opened-the-review));
 - a generated **PR summary** (why the change, things to note, change outline
   with clickable citations) appears at the top while you browse — cached per
   head commit, regenerate on demand;
@@ -198,20 +198,26 @@ own permissions — and the review shows the edit right away.
 
 ```sh
 review-master --install-mcp     # registers `review-master --mcp` with Claude Code (user scope)
-claude --dangerously-load-development-channels server:review-master
-> open review-master            # the session calls the open_review tool
+claude
+> open review-master            # the session opens the review, then serves it
 ```
 
-- review-master runs as the session's MCP server. Requests from the review UI reach the
-  session as [channel](https://code.claude.com/docs/en/channels-reference) events, and it
-  answers with the `reply` tool (answers that do not match the request's schema are
-  sent back). Channels are a Claude Code research preview: without the
-  `--dangerously-load-development-channels server:review-master` flag Claude Code drops
-  the events silently, and the chat says so after 45 s (`pending_requests` lets the
-  session fetch them anyway).
+- review-master runs as the session's MCP server. After `open_review` the session calls
+  `wait_for_requests`, which returns when you ask something in the review (Claude Code
+  lets a tool call run for hours, so waiting costs nothing); it answers with the `reply`
+  tool — answers that do not match the request's schema are sent back — and waits again.
+  While it serves the review the terminal shows the call running; **Esc** takes the
+  session back (ask it to "keep serving review-master" to resume). If a question gets no
+  answer within 45 s, the chat says why.
 - The session works one thing at a time: a request waits while it is busy.
-- Permission prompts of the session (Edit, Write, Bash, …) also show on the review page
-  with **Allow** / **Deny**; the terminal dialog stays open too, and the first answer counts.
+- Where your organization allows Claude Code
+  [channels](https://code.claude.com/docs/en/channels-reference) (a research preview,
+  off for many Team/Enterprise orgs), start it with
+  `claude --dangerously-load-development-channels server:review-master`: requests then
+  also reach a session that is not waiting, and its permission prompts (Edit, Write,
+  Bash, …) show on the review page with **Allow** / **Deny** — the terminal dialog stays
+  open too, and the first answer counts. Each request is answered once, whichever way it
+  arrived.
 - `open_review` takes the same choices as the command line: the local changes (default),
   `base`, or a pull/merge request as `target`. The engine dialog lists the session as
   *Claude Code session*; switching to another engine works as usual (the session is never

@@ -189,7 +189,7 @@ fn install_mcp() -> Result<(), String> {
         return Err(format!("`claude mcp add` failed; if `{}` is already registered, `claude mcp remove --scope user {}` first", mcp::SERVER_NAME, mcp::SERVER_NAME));
     }
     println!(
-        "registered `{} --mcp` with Claude Code as `{}`.\nStart Claude Code with the review-master channel so the review UI can talk to the session:\n  claude --dangerously-load-development-channels server:{}\nthen ask it to open a review (\"open review-master\").",
+        "registered `{} --mcp` with Claude Code as `{}`.\nIn a Claude Code session, ask it to \"open review-master\": it opens the review and then serves it\n(it waits for your questions with the wait_for_requests tool; press Esc in the terminal to take the session back).\nWhere channels are allowed, `claude --dangerously-load-development-channels server:{}` also lets a session that is\nnot waiting get the questions, and shows its permission prompts on the review page.",
         exe.display(),
         mcp::SERVER_NAME,
         mcp::SERVER_NAME

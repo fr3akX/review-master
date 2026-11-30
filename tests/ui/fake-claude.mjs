@@ -1,11 +1,13 @@
 // Fake Claude Code session for the UI tests: starts `review-master --mcp` the way
 // Claude Code does (stdio MCP), opens a local review with the `open_review` tool, and
-// answers the review UI's channel events like a session would:
+// answers the review UI's requests like a session would:
 //   chat "…fix…"        edits src/math.js, then replies what changed
 //   chat "…permission…" asks for a permission (relayed to the page), waits for the
 //                       verdict, replies with it
 //   other chat          a plain answer
 //   summary / flows     schema-valid results
+// FAKE_CLAUDE_MODE=wait plays a session without channels (switched off for its
+// organization): it ignores channel events and serves through `wait_for_requests`.
 // Everything it receives is logged to $FAKE_GH_OUT's directory, harness.log.
 // usage: node fake-claude.mjs <review-master> <demo dir> [review-master args…]
 import { spawn } from 'node:child_process';
@@ -14,7 +16,7 @@ import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 
 const [bin, demo, ...extra] = process.argv.slice(2);
-const log = join(dirname(process.env.FAKE_GH_OUT), 'harness.log');
+const log = join(dirname(process.env.FAKE_GH_OUT), `harness-${process.env.FAKE_CLAUDE_MODE || 'channel'}.log`);
 const note = line => appendFileSync(log, line + '\n');
 const rm = spawn(bin, ['--mcp', ...extra], { cwd: demo, stdio: ['pipe', 'pipe', 'inherit'] });
 rm.on('exit', code => { note(`exit ${code}`); process.exit(0); });
@@ -31,6 +33,7 @@ const tool = async (name, args) => {
   return text;
 };
 let verdict = null; // resolves when the page answers a permission prompt
+const waitMode = process.env.FAKE_CLAUDE_MODE === 'wait';
 
 createInterface({ input: rm.stdout }).on('line', async line => {
   const msg = JSON.parse(line);
@@ -44,15 +47,17 @@ createInterface({ input: rm.stdout }).on('line', async line => {
     if (verdict) verdict(msg.params.behavior);
     return;
   }
-  if (msg.method !== 'notifications/claude/channel') return;
-  const { content, meta } = msg.params;
-  note(`event ${meta.kind} ${meta.request_id}`);
-  const id = meta.request_id;
-  if (meta.kind === 'summary') {
+  if (msg.method !== 'notifications/claude/channel' || waitMode) return;
+  await answer(msg.params.meta.kind, msg.params.meta.request_id, msg.params.content);
+});
+
+async function answer(kind, id, content) {
+  note(`event ${kind} ${id}`);
+  if (kind === 'summary') {
     await tool('reply', { request_id: id, result: { summary: '## Why the change\nSession summary: entries expire.\n## Special things to note\n- None.\n## Change outline\n```\nsrc/store/ttl.rs new\n```\n' } });
-  } else if (meta.kind === 'flows') {
+  } else if (kind === 'flows') {
     await tool('reply', { request_id: id, result: { flows: [] } });
-  } else if (meta.kind === 'chat') {
+  } else if (kind === 'chat') {
     const question = (/(?:^|\n)(?:Question|Follow-up question from the reviewer): (.*)/.exec(content) || [, ''])[1];
     if (/fix/i.test(question)) {
       await tool('progress', { request_id: id, text: 'editing src/math.js' });
@@ -70,9 +75,17 @@ createInterface({ input: rm.stdout }).on('line', async line => {
       await tool('reply', { request_id: id, answer: 'Session answer: it counts hits in `src/store/cache.rs:17`.' });
     }
   }
-});
+}
 
 const init = await call('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'fake-claude', version: '0' } });
 note(`initialized ${JSON.stringify(init.result.capabilities.experimental)}`);
 send({ method: 'notifications/initialized' });
 note(`open ${await tool('open_review', { local: true })}`);
+if (waitMode) {
+  // Serve the review the way a session without channels does: wait, answer, repeat.
+  for (;;) {
+    const text = await tool('wait_for_requests', { timeout_seconds: 60 });
+    if (text.startsWith('No review is open')) break;
+    for (const m of text.matchAll(/<request request_id="([^"]+)" kind="([^"]+)">\n([\s\S]*?)\n<\/request>/g)) await answer(m[2], m[1], m[3]);
+  }
+}

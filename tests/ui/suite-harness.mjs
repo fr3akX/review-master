@@ -1,13 +1,16 @@
 // review-master opened by a (fake) Claude Code session: the session answers chat,
-// summary and flows; a requested fix edits the worktree and shows live; permission
-// prompts are answered from the page.
+// summary and flows; a requested fix edits the worktree and shows live; with channels,
+// permission prompts are answered from the page. FAKE_CLAUDE_MODE=wait: the session
+// has no channels and serves the review through wait_for_requests.
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 let fails = 0;
 const check = (name, ok, extra = '') => { if (!ok) fails++; console.log(ok ? 'ok  ' : 'FAIL', name, ok ? '' : extra); };
 export default async page => {
   const q = (fn, ...a) => page.eval(fn, ...a);
-  const harness = () => readFileSync(join(dirname(process.env.FAKE_GH_OUT), 'harness.log'), 'utf8');
+  const mode = process.env.FAKE_CLAUDE_MODE || 'channel';
+  const harness = () => readFileSync(join(dirname(process.env.FAKE_GH_OUT), `harness-${mode}.log`), 'utf8');
+  console.log(`(session ${mode === 'wait' ? 'without channels, serving through wait_for_requests' : 'with channels'})`);
   await page.waitFor(() => document.querySelectorAll('section.file').length >= 8);
   check('opened by the session, which declared the channel', harness().includes('initialized {"claude/channel":{},"claude/channel/permission":{}}') && /open review-master is open at http/.test(harness()), harness());
   check('the session is the engine', await q(() => document.querySelector('#engine-chip').textContent === 'Claude Code session'));
@@ -35,6 +38,11 @@ export default async page => {
   await page.waitFor(() => document.querySelector('#summary-card .msg.outdated'), 6000);
   check('the summary is marked outdated, not regenerated', harness().split('\n').filter(l => l.startsWith('event summary')).length === 1);
 
+  if (mode === 'wait') {
+    check('served without channels: requests came through wait_for_requests', !harness().includes('tool-error wait_for_requests'), harness());
+    if (fails) throw new Error(fails + ' failed');
+    return; // Claude Code relays permission prompts only to channels
+  }
   // A permission prompt from the session, answered on the page.
   await q(t => { const ta = document.querySelector('#chat-input'); ta.value = t; ta.dispatchEvent(new Event('input')); document.querySelector('#chat-send').click(); }, 'This needs permission');
   await page.waitFor(() => document.querySelector('.permission'), 8000);
