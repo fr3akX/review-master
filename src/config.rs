@@ -27,6 +27,9 @@ pub struct Config {
     /// Stored in a private (0600) file; `$OPENAI_API_KEY` wins when set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub openai_api_key: Option<String>,
+    /// Speech to text for dictation (`[voice]`); absent: off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice: Option<crate::voice::VoiceConfig>,
 }
 
 /// `$XDG_CONFIG_HOME/review-master`, else `$HOME/.config/review-master`.

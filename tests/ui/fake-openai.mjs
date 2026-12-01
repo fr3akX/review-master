@@ -1,16 +1,41 @@
 // Fake OpenAI-compatible server: serves models `fake` and `fake-2`, answers every chat
 // completion with a JSON answer and records each request's `model effort` (effort `-`
-// when absent) next to $FAKE_GH_OUT.
+// when absent) next to $FAKE_GH_OUT. `/audio/transcriptions` answers "dictated words"
+// and records the form it got (model, prompt, the WAV's format) in voice.log there.
 import http from 'node:http';
 import { appendFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 const port = +process.argv[2] || 8765;
 const requestLog = process.env.FAKE_GH_OUT && join(dirname(process.env.FAKE_GH_OUT), 'requests.log');
+const voiceLog = process.env.FAKE_GH_OUT && join(dirname(process.env.FAKE_GH_OUT), 'voice.log');
+
+// multipart/form-data → { field: value } (latin1, so binary file bytes survive).
+function formFields(buf, contentType) {
+  const boundary = (/boundary=([^;]+)/.exec(contentType || '') || [])[1];
+  const fields = {};
+  for (const part of buf.toString('latin1').split(`--${boundary}`)) {
+    const name = (/name="([^"]+)"/.exec(part) || [])[1];
+    const at = part.indexOf('\r\n\r\n');
+    if (name && at >= 0) fields[name] = part.slice(at + 4, part.lastIndexOf('\r\n'));
+  }
+  return fields;
+}
+
 http.createServer((req, res) => {
-  let body = '';
-  req.on('data', c => (body += c));
+  const chunks = [];
+  req.on('data', c => chunks.push(c));
   req.on('end', async () => {
     res.setHeader('Content-Type', 'application/json');
+    const raw = Buffer.concat(chunks);
+    if (req.url.endsWith('/audio/transcriptions')) {
+      const f = formFields(raw, req.headers['content-type']);
+      const wav = f.file || '';
+      const u32 = at => [0, 1, 2, 3].reduce((n, i) => n + (wav.charCodeAt(at + i) << (8 * i)), 0);
+      const entry = { model: f.model, prompt: f.prompt || null, wav: wav.startsWith('RIFF') && wav.slice(8, 12) === 'WAVE', rate: u32(24), bytes: wav.length };
+      if (voiceLog) appendFileSync(voiceLog, JSON.stringify(entry) + '\n');
+      return res.end(JSON.stringify({ text: ' dictated words' }));
+    }
+    const body = raw.toString('utf8');
     if (req.url.endsWith('/models')) return res.end(JSON.stringify({ data: [{ id: 'fake' }, { id: 'fake-2' }] }));
     const j = JSON.parse(body || '{}');
     if (requestLog) appendFileSync(requestLog, `${j.model} ${j.reasoning_effort ?? '-'}\n`);

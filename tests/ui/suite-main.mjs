@@ -335,6 +335,47 @@ export default async page => {
   await page.waitFor(() => document.querySelector('#engine-chip').textContent === 'openai · fake');
   check('back to model fake and the engine default effort, saved', /^model = "fake"$/m.test(config()) && !/^effort/m.test(config()), config());
 
+  // ── voice: push-to-talk dictation into a text box, through a Whisper-style endpoint
+  const voiceLog = () => {
+    try { return readFileSync(join(dirname(process.env.FAKE_GH_OUT), 'voice.log'), 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l)); } catch { return []; }
+  };
+  const holdCtrlSpace = async ms => {
+    const key = { key: ' ', code: 'Space', modifiers: 2, windowsVirtualKeyCode: 32 };
+    await page.send('Input.dispatchKeyEvent', { type: 'keyDown', ...key });
+    await page.sleep(ms);
+    await page.send('Input.dispatchKeyEvent', { type: 'keyUp', ...key });
+  };
+  await q(() => document.activeElement.blur());
+  await page.key('c');
+  await page.waitFor(() => document.querySelector('#chat-input'));
+  await q(() => { const ta = document.querySelector('#chat-input'); ta.value = 'Please explain'; ta.focus(); ta.setSelectionRange(14, 14); });
+  await holdCtrlSpace(300);
+  await page.waitFor(() => [...document.querySelectorAll('.toast')].some(t => t.textContent.includes('Dictation is off')));
+  check('with dictation off, push-to-talk says where to turn it on', await q(() => document.querySelector('#voice-chip').textContent === 'voice off'));
+  const whisperUrl = await q(() => fetch('/api/engines').then(r => r.json()).then(e => e.openai.base_url));
+  await q(() => document.querySelector('#voice-chip').click());
+  await page.waitFor(() => document.querySelector('.voice-box'));
+  await q(u => {
+    document.querySelector('input[name="voice-provider"][value="whisper"]').click();
+    document.querySelector('.voice-box input[aria-label="Whisper server URL"]').value = u;
+  }, whisperUrl);
+  await page.shot('voice');
+  await q(() => [...document.querySelectorAll('.voice-box .btn')].find(b => b.textContent === 'Save & test').click());
+  await page.waitFor(() => (document.querySelector('.voice-result') || {}).textContent?.startsWith('Works') || (document.querySelector('.voice-box .engine-error') || {}).textContent, 8000);
+  check('Save & test reaches the Whisper server with a WAV', voiceLog().length === 1 && voiceLog()[0].wav && voiceLog()[0].rate === 16000, JSON.stringify(voiceLog()) + await q(() => document.querySelector('.voice-box').textContent));
+  await q(() => document.querySelector('.voice-box .icon-btn[aria-label="Close"]').click());
+  check('the voice chip names the provider; the choice is saved', await q(() => document.querySelector('#voice-chip').textContent === 'voice · Whisper') && /\[voice\]\nprovider = "whisper"/.test(config()), config());
+  await q(() => { const ta = document.querySelector('#chat-input'); ta.focus(); ta.setSelectionRange(14, 14); });
+  await holdCtrlSpace(1500);
+  await page.waitFor(() => document.querySelector('#chat-input').value === 'Please explain dictated words', 10000).catch(() => {});
+  const dictated = voiceLog().pop() || {};
+  check('push-to-talk: 16 kHz WAV out, text before the cursor as the prompt, words in at the cursor',
+    await q(() => document.querySelector('#chat-input').value) === 'Please explain dictated words' &&
+    dictated.wav && dictated.rate === 16000 && dictated.bytes > 32000 && (dictated.prompt || '').startsWith('Please explain') && dictated.model === 'whisper-1',
+    JSON.stringify(dictated) + ' / ' + await q(() => document.querySelector('#chat-input').value));
+  await q(() => { document.querySelector('#chat-input').value = ''; });
+  await page.key('Escape', { vk: 27 });
+
   // ── review drawer: body persists across reload
   await q(() => document.activeElement.blur());
   await page.key('r');

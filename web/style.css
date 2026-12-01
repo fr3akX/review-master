@@ -243,6 +243,25 @@ button.chip:hover { color: var(--fg); border-color: var(--fg-faint); }
 button.chip.engine { cursor: pointer; }
 button.chip.engine:hover { border-color: var(--fg-faint); color: var(--fg); }
 .engine-box { width: 640px; }
+.voice-box { width: 560px; }
+.voice-field { margin-bottom: 4px; }
+.voice-box .hint code { font-size: 11px; overflow-wrap: anywhere; }
+.voice-result:empty { display: none; }
+/* dictation in progress: bottom centre, above the page */
+.voice-pill {
+  position: fixed;
+  bottom: 24px;
+  left: 50%;
+  z-index: 65;
+  padding: 8px 16px;
+  border: 1px solid var(--red);
+  border-radius: 999px;
+  background: var(--panel);
+  box-shadow: var(--shadow);
+  color: var(--fg);
+  font-size: 13px;
+  transform: translateX(-50%);
+}
 .engine-body { display: flex; flex-direction: column; gap: 12px; padding: 4px 16px 16px; }
 .engine-list { display: flex; flex-direction: column; gap: 6px; }
 .engine-row { padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--radius); cursor: pointer; }

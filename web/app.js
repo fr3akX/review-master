@@ -50,6 +50,7 @@ const S = {
   scopeChain: Promise.resolve(), // serializes POST /api/scope
   scopePop: null, // open "N excluded" restore popover
   engineDlg: null, // open engine dialog (engine, model, effort, sign-in)
+  voice: { settings: null, rec: null, dlg: null }, // dictation: provider settings, the recording in progress, the open Voice dialog
   io: null, // IntersectionObserver that lazily loads diffs
   sym: null, // { el } — open symbol (LSP) popup
   foldOverrides: new Map(), // "path|foldKey" → open: per-fold choices since the last tests-toggle flip (persisted)
@@ -493,6 +494,274 @@ function renderPermissions() {
       h('span', { class: 'spacer' }),
       h('button', { class: 'btn small danger', onclick: () => answerPermission(p.request_id, false) }, 'Deny'),
       h('button', { class: 'btn small primary', onclick: () => answerPermission(p.request_id, true) }, 'Allow')))));
+}
+
+// ───────────── voice: dictation ─────────────
+// Hold Ctrl+Space in a text box to talk; on release the recording (16 kHz mono WAV,
+// made here so no server needs ffmpeg) goes to the configured speech-to-text provider
+// (a local Whisper server or OpenAI) and the text lands at the cursor, as if typed.
+
+const VOICE_RATE = 16000;
+const VOICE_MAX_MS = 5 * 60 * 1000;
+const VOICE_TAP = `class Tap extends AudioWorkletProcessor {
+  process(inputs) { const ch = inputs[0] && inputs[0][0]; if (ch) this.port.postMessage(ch.slice(0)); return true; }
+}
+registerProcessor('rm-voice-tap', Tap);`;
+
+const voiceLabel = s => (!s || !s.provider ? 'voice off' : s.provider === 'openai' ? 'voice · OpenAI' : 'voice · Whisper');
+
+async function loadVoice() {
+  try {
+    S.voice.settings = await api('GET', '/api/voice', undefined, true);
+  } catch {
+    return;
+  }
+  renderVoiceChip();
+}
+
+function renderVoiceChip() {
+  $('#voice-chip').textContent = voiceLabel(S.voice.settings);
+}
+
+// Text fields dictation can write into.
+const dictatable = el => el instanceof HTMLElement && !el.disabled && !el.readOnly &&
+  (el.tagName === 'TEXTAREA' || (el.tagName === 'INPUT' && ['text', 'search', ''].includes(el.getAttribute('type') || '')));
+
+function voicePill(text) {
+  const pill = $('#voice-pill');
+  pill.hidden = !text;
+  pill.textContent = text || '';
+}
+
+function onVoiceKeyDown(e) {
+  if (e.code !== 'Space' || !e.ctrlKey || e.metaKey || e.altKey) return;
+  if (!dictatable(e.target)) return;
+  e.preventDefault();
+  if (e.repeat || S.voice.rec) return;
+  if (!S.voice.settings || !S.voice.settings.provider) {
+    toast('Dictation is off: click the voice chip in the header to choose a speech-to-text provider.', 'info', 6000);
+    return;
+  }
+  startDictation(e.target);
+}
+
+function onVoiceKeyUp(e) {
+  if (S.voice.rec && (e.code === 'Space' || e.key === 'Control')) {
+    e.preventDefault();
+    finishDictation();
+  }
+}
+
+async function startDictation(target) {
+  const rec = { target, start: target.selectionStart ?? target.value.length, end: target.selectionEnd ?? target.value.length, chunks: [], stopped: false };
+  S.voice.rec = rec;
+  voicePill('● Listening… release Ctrl+Space to transcribe');
+  try {
+    rec.stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } });
+    rec.ctx = new AudioContext();
+    const url = URL.createObjectURL(new Blob([VOICE_TAP], { type: 'application/javascript' }));
+    await rec.ctx.audioWorklet.addModule(url);
+    URL.revokeObjectURL(url);
+    const tap = new AudioWorkletNode(rec.ctx, 'rm-voice-tap');
+    tap.port.onmessage = ev => rec.chunks.push(ev.data);
+    const mute = rec.ctx.createGain();
+    mute.gain.value = 0; // the graph has to reach the output to run; nothing is heard
+    rec.ctx.createMediaStreamSource(rec.stream).connect(tap);
+    tap.connect(mute).connect(rec.ctx.destination);
+    rec.limit = setTimeout(finishDictation, VOICE_MAX_MS);
+  } catch (err) {
+    stopRecording(rec);
+    S.voice.rec = null;
+    voicePill(null);
+    toast(`Cannot record: ${err.message || err.name}. Allow the microphone for this page.`, 'error', 8000);
+    return;
+  }
+  if (rec.stopped) finishDictation(); // released while the microphone was starting
+}
+
+function stopRecording(rec) {
+  clearTimeout(rec.limit);
+  if (rec.stream) rec.stream.getTracks().forEach(t => t.stop());
+  if (rec.ctx) rec.ctx.close().catch(() => {});
+}
+
+async function finishDictation() {
+  const rec = S.voice.rec;
+  if (!rec) return;
+  if (!rec.ctx) {
+    rec.stopped = true; // still starting: finish once it runs
+    return;
+  }
+  S.voice.rec = null;
+  stopRecording(rec);
+  const samples = rec.chunks.reduce((n, c) => n + c.length, 0);
+  if (samples < rec.ctx.sampleRate * 0.3) {
+    voicePill(null);
+    toast('Hold Ctrl+Space while you speak, then release.', 'info', 3000);
+    return;
+  }
+  voicePill('Transcribing…');
+  const wav = encodeWav(resample(rec.chunks, samples, rec.ctx.sampleRate, VOICE_RATE), VOICE_RATE);
+  const before = rec.target.value.slice(0, rec.start);
+  const prompt = [before.slice(-600), S.current && S.current.path].filter(Boolean).join('\n');
+  let text;
+  try {
+    const res = await fetch(`/api/voice/transcribe?prompt=${encodeURIComponent(prompt)}`, { method: 'POST', headers: { 'Content-Type': 'audio/wav' }, body: wav });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    text = (data.text || '').trim();
+  } catch (err) {
+    voicePill(null);
+    toast(`Transcription failed: ${err.message}`, 'error', 10000);
+    return;
+  }
+  voicePill(null);
+  if (!text) {
+    toast('Nothing was heard.', 'info', 3000);
+    return;
+  }
+  insertDictation(rec, text);
+}
+
+// The text at the cursor (replacing what was selected), spaced from its neighbours.
+function insertDictation(rec, text) {
+  const el = rec.target;
+  const value = el.value;
+  const start = Math.min(rec.start, value.length);
+  const end = Math.min(rec.end, value.length);
+  const lead = start > 0 && !/\s/.test(value[start - 1]) ? ' ' : '';
+  const trail = end < value.length && !/\s/.test(value[end]) ? ' ' : '';
+  const piece = lead + text + trail;
+  el.value = value.slice(0, start) + piece + value.slice(end);
+  const caret = start + piece.length - trail.length;
+  el.focus();
+  el.setSelectionRange(caret, caret);
+  el.dispatchEvent(new Event('input', { bubbles: true }));
+}
+
+// Mono float chunks at `from` Hz → one Float32Array at `to` Hz (linear interpolation).
+function resample(chunks, total, from, to) {
+  const input = new Float32Array(total);
+  let at = 0;
+  for (const c of chunks) {
+    input.set(c, at);
+    at += c.length;
+  }
+  if (from === to) return input;
+  const out = new Float32Array(Math.floor(total * to / from));
+  const step = from / to;
+  for (let i = 0; i < out.length; i++) {
+    const pos = i * step;
+    const j = Math.floor(pos);
+    const k = Math.min(j + 1, total - 1);
+    out[i] = input[j] + (input[k] - input[j]) * (pos - j);
+  }
+  return out;
+}
+
+// 16-bit PCM mono WAV.
+function encodeWav(samples, rate) {
+  const buf = new ArrayBuffer(44 + samples.length * 2);
+  const v = new DataView(buf);
+  const text = (off, s) => [...s].forEach((ch, i) => v.setUint8(off + i, ch.charCodeAt(0)));
+  text(0, 'RIFF');
+  v.setUint32(4, 36 + samples.length * 2, true);
+  text(8, 'WAVEfmt ');
+  v.setUint32(16, 16, true);
+  v.setUint16(20, 1, true); // PCM
+  v.setUint16(22, 1, true); // mono
+  v.setUint32(24, rate, true);
+  v.setUint32(28, rate * 2, true);
+  v.setUint16(32, 2, true);
+  v.setUint16(34, 16, true);
+  text(36, 'data');
+  v.setUint32(40, samples.length * 2, true);
+  samples.forEach((s, i) => v.setInt16(44 + i * 2, Math.max(-1, Math.min(1, s)) * 0x7fff, true));
+  return new Blob([buf], { type: 'audio/wav' });
+}
+
+function closeVoiceDialog() {
+  if (!S.voice.dlg) return;
+  S.voice.dlg.el.remove();
+  S.voice.dlg = null;
+}
+
+function toggleVoiceDialog() {
+  if (S.voice.dlg) return closeVoiceDialog();
+  const s = S.voice.settings || { defaults: {} };
+  const d = S.voice.dlg = { provider: s.provider || null };
+  const field = (label, input) => h('label', { class: 'engine-field voice-field' }, h('span', { class: 'engine-label' }, label), input);
+  d.url = h('input', { class: 'engine-input', type: 'text', spellcheck: 'false', 'aria-label': 'Whisper server URL', placeholder: s.defaults.whisper_url || '' });
+  d.url.value = s.url || '';
+  d.model = h('input', { class: 'engine-input', type: 'text', spellcheck: 'false', 'aria-label': 'Model' });
+  d.model.value = s.model || '';
+  d.key = h('input', { class: 'engine-input', type: 'password', autocomplete: 'off', 'aria-label': 'OpenAI API key' });
+  d.key.placeholder = s.openai_key ? `using ${s.openai_key} (leave empty to keep)` : 'sk-… (needed: no key found)';
+  d.result = h('div', { class: 'hint voice-result' });
+  d.error = h('div', { class: 'engine-error', role: 'alert' });
+  const radio = (value, label, note) => h('label', { class: 'radio' },
+    h('input', { type: 'radio', name: 'voice-provider', value: value || 'off', checked: d.provider === value, onchange: () => { d.provider = value; renderVoiceFields(); } }),
+    h('span', { class: 'radio-text' }, h('strong', {}, label), h('span', { class: 'dim' }, note)));
+  d.whisperBox = h('div', {}, field('Server', d.url),
+    h('div', { class: 'hint' }, 'A Whisper server you run, OpenAI-compatible: whisper.cpp\'s ',
+      h('code', {}, 'whisper-server -m ggml-base.en.bin --port 8080 --inference-path /v1/audio/transcriptions'), '. Audio stays on this machine.'));
+  d.openaiBox = h('div', {}, field('API key', d.key), h('div', { class: 'hint' }, 'Audio is sent to OpenAI.'));
+  d.modelBox = field('Model', d.model);
+  const renderVoiceFields = () => {
+    d.whisperBox.hidden = d.provider !== 'whisper';
+    d.openaiBox.hidden = d.provider !== 'openai';
+    d.modelBox.hidden = !d.provider;
+    d.model.placeholder = d.provider === 'openai' ? s.defaults.openai_model || '' : 'the one the server loaded';
+  };
+  d.save = h('button', { class: 'btn primary', type: 'button', onclick: () => saveVoice(false) }, 'Save');
+  d.test = h('button', { class: 'btn', type: 'button', onclick: () => saveVoice(true) }, 'Save & test');
+  d.el = h('div', { class: 'modal', onclick: e => { if (e.target === d.el) closeVoiceDialog(); } },
+    h('div', { class: 'modal-box voice-box', role: 'dialog', 'aria-label': 'Voice' },
+      h('div', { class: 'drawer-head' }, h('h2', {}, 'Voice'), h('span', { class: 'spacer' }),
+        h('button', { class: 'icon-btn', 'aria-label': 'Close', onclick: closeVoiceDialog }, '×')),
+      h('div', { class: 'engine-body' },
+        h('div', { class: 'hint' }, 'Dictation: hold ', h('kbd', {}, 'Ctrl'), '+', h('kbd', {}, 'Space'), ' in a text box, speak, release — the text goes in at the cursor.'),
+        h('div', { class: 'radios' },
+          radio(null, 'Off', ''),
+          radio('whisper', 'Local Whisper', 'a Whisper server on this machine'),
+          radio('openai', 'OpenAI', 'gpt-transcribe')),
+        d.whisperBox, d.openaiBox, d.modelBox, d.result, d.error,
+        h('div', { class: 'engine-actions' }, h('span', { class: 'spacer' }),
+          h('button', { class: 'btn', type: 'button', onclick: closeVoiceDialog }, 'Cancel'), d.test, d.save))));
+  renderVoiceFields();
+  document.body.append(d.el);
+}
+
+async function saveVoice(test) {
+  const d = S.voice.dlg;
+  const body = { provider: d.provider, url: d.url.value.trim() || null, model: d.model.value.trim() || null };
+  if (d.key.value.trim()) body.api_key = d.key.value.trim();
+  d.error.textContent = '';
+  d.result.textContent = '';
+  let r;
+  try {
+    r = await api('POST', '/api/voice', body, true);
+  } catch (e) {
+    d.error.textContent = e.message;
+    return;
+  }
+  S.voice.settings = r;
+  renderVoiceChip();
+  if (r.save_error) toast(`Voice settings apply now, but were not saved: ${r.save_error}`, 'warn', 8000);
+  if (!test) {
+    closeVoiceDialog();
+    toast(r.provider ? `${voiceLabel(r)} — hold Ctrl+Space in a text box to dictate` : 'Dictation off', 'ok', 4000);
+    return;
+  }
+  if (!r.provider) return closeVoiceDialog();
+  d.result.textContent = 'Testing…';
+  try {
+    await api('POST', '/api/voice/test', undefined, true);
+    d.result.textContent = 'Works: the provider transcribed a test recording.';
+  } catch (e) {
+    d.result.textContent = '';
+    d.error.textContent = e.message;
+  }
 }
 
 async function applyChange(ev) {
@@ -4139,6 +4408,7 @@ function toggleHelp() {
           row(['v'], 'Mark the current file viewed (collapses it)'),
           row(['x'], 'Collapse or expand the current file'),
           row(['m'], 'Markdown file: rendered / line diff'),
+          row(['Ctrl+Space'], 'Hold in a text box to dictate (set up voice from the header)'),
           row(['c'], 'Chat'),
           row(['r'], 'Review drawer: summary, drafts, submit'),
           row(['f'], 'LLM findings: import a review, list, restore'),
@@ -4164,6 +4434,7 @@ function onKeyDown(e) {
     else if (S.sym) closeSym();
     else if (S.scopePop) closeScopePop();
     else if (S.engineDlg) closeEngineDialog();
+    else if (S.voice.dlg) closeVoiceDialog();
     else if (S.viewer && S.viewer.outlineEl) closeOutline();
     else if (S.walk) exitWalk();
     else if (S.viewer) closeViewer();
@@ -4177,7 +4448,7 @@ function onKeyDown(e) {
     return;
   }
   if (e.metaKey || e.ctrlKey || e.altKey || typing(e.target) || !S.info) return;
-  if ((S.help && e.key !== '?') || S.engineDlg) return;
+  if ((S.help && e.key !== '?') || S.engineDlg || S.voice.dlg) return;
   const cur = S.current || S.order[0];
   const inDiff = !S.viewer; // these act on the diff column behind the file viewer
   if (e.key === 'j' || e.key === 'k') stepFile(e.key === 'j' ? 1 : -1);
@@ -4290,9 +4561,14 @@ function wire() {
     outlineFrame = requestAnimationFrame(() => S.viewer && markCurrentSymbol(S.viewer));
   }, { passive: true });
   document.addEventListener('keydown', onKeyDown);
+  // Push-to-talk works inside text boxes, so it listens before their own handlers.
+  document.addEventListener('keydown', onVoiceKeyDown, true);
+  document.addEventListener('keyup', onVoiceKeyUp, true);
+  window.addEventListener('blur', () => finishDictation());
   wireResizers();
   $('#btn-help').addEventListener('click', toggleHelp);
   $('#engine-chip').addEventListener('click', toggleEngineDialog);
+  $('#voice-chip').addEventListener('click', toggleVoiceDialog);
 
   const filter = $('#file-filter');
   const setFilter = value => {
@@ -4426,6 +4702,7 @@ async function boot() {
   loadFindings();
   connectEvents();
   loadPermissions();
+  loadVoice();
   const [drafts, threads] = await Promise.all([get('/api/drafts'), get('/api/threads')]);
   S.drafts = drafts || [];
   S.threads = threads || [];

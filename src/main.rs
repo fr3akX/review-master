@@ -33,6 +33,7 @@ mod skill;
 mod term;
 mod update;
 mod verify;
+mod voice;
 
 use clap::Parser;
 use std::path::{Path, PathBuf};
@@ -441,6 +442,7 @@ async fn prepare(args: &Args, session: Option<std::sync::Arc<mcp::Link>>) -> Res
         cache_dir.join(format!("findings-{draft_key}.json")),
         cache_dir.join(format!("flows-{draft_key}.json")),
         lsp,
+        cfg.voice.clone().unwrap_or_default(),
     );
     for (name, text) in &reviews {
         let imported = state.import_findings(name, text);

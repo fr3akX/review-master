@@ -63,6 +63,8 @@ pub struct AppState {
     switching: tokio::sync::Mutex<()>,
     /// A sign-in the UI started (`codex login`, `claude auth login`, `--anthropic-login`).
     login: Mutex<Option<Arc<login::LoginRun>>>,
+    /// Speech to text for dictation (`[voice]`).
+    voice: Mutex<crate::voice::VoiceConfig>,
     /// The forge login (`gh` / `glab`), for own-request hints in the UI.
     pub viewer: Option<String>,
     pub lsp: Lsp,
@@ -146,6 +148,7 @@ impl AppState {
         findings_file: PathBuf,
         flows_file: PathBuf,
         lsp: Lsp,
+        voice: crate::voice::VoiceConfig,
     ) -> Arc<AppState> {
         let stored: StoredScope = fs::read(&scope_file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         let excluded: Vec<String> = stored.excluded.into_iter().filter(|p| change.full.file(p).is_some()).collect();
@@ -182,6 +185,7 @@ impl AppState {
             cache_dir: engine.cache_dir,
             switching: tokio::sync::Mutex::new(()),
             login: Mutex::new(None),
+            voice: Mutex::new(voice),
             viewer,
             lsp,
             drafts: Mutex::new(DraftStore::load(drafts_file)),
@@ -493,6 +497,10 @@ pub async fn serve(listener: TcpListener, state: Arc<AppState>) -> std::io::Resu
         .route("/api/events", get(events))
         .route("/api/permissions", get(permissions))
         .route("/api/permission", post_to(permission_verdict))
+        .route("/api/voice", get(voice_settings).post(set_voice))
+        .route("/api/voice/test", post_to(test_voice))
+        // A dictation is a WAV of up to a few minutes; OpenAI takes files up to 25 MB.
+        .route("/api/voice/transcribe", post_to(transcribe).layer(axum::extract::DefaultBodyLimit::max(25 * 1024 * 1024)))
         .with_state(state.clone());
     // A page on another site that resolves its name to 127.0.0.1 (DNS rebinding) must not
     // reach the API: on loopback, only `localhost` names are answered.
@@ -578,6 +586,96 @@ fn engine_json(st: &AppState) -> Value {
         "kind": engine.kind().id(), "model": engine.model(),
         "effort": st.effort(), "effort_levels": engine.effort_levels(),
     })
+}
+
+// ---- voice: dictation ---------------------------------------------------------
+
+/// The OpenAI key transcription would use, and where it comes from.
+fn voice_key(st: &AppState, cfg: &crate::voice::VoiceConfig) -> Option<crate::voice::Key> {
+    let opts = st.engine_opts.lock().unwrap().clone();
+    crate::voice::openai_key(cfg, &opts.openai_base_url, opts.openai_api_key.as_deref(), crate::voice::codex_home().as_deref())
+}
+
+fn voice_json(st: &AppState) -> Value {
+    let cfg = st.voice.lock().unwrap().clone();
+    let key = voice_key(st, &cfg);
+    json!({
+        "provider": cfg.provider, "url": cfg.url, "model": cfg.model,
+        "openai_key": key.map(|k| k.source),
+        "defaults": { "whisper_url": crate::voice::WHISPER_DEFAULT_URL, "openai_model": crate::voice::OPENAI_DEFAULT_MODEL },
+    })
+}
+
+async fn voice_settings(State(st): State<Arc<AppState>>) -> Json<Value> {
+    Json(voice_json(&st))
+}
+
+#[derive(Deserialize)]
+struct VoiceRequest {
+    /// `null`: dictation off.
+    provider: Option<crate::voice::Provider>,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+    /// Absent keeps the saved key, empty removes it.
+    #[serde(default)]
+    api_key: Option<String>,
+}
+
+/// Change the dictation settings; they are saved to the configuration for later runs.
+async fn set_voice(State(st): State<Arc<AppState>>, Json(req): Json<VoiceRequest>) -> ApiResult {
+    let url = clean(req.url);
+    if let Some(u) = &url {
+        reqwest::Url::parse(u).map_err(|_| fail(StatusCode::BAD_REQUEST, format!("`{u}` is not a URL (e.g. {})", crate::voice::WHISPER_DEFAULT_URL)))?;
+    }
+    let cfg = {
+        let mut voice = st.voice.lock().unwrap();
+        voice.provider = req.provider;
+        voice.url = url;
+        voice.model = clean(req.model);
+        if let Some(key) = req.api_key {
+            voice.api_key = clean(Some(key));
+        }
+        voice.clone()
+    };
+    let saved = crate::config::load().and_then(|c| {
+        let mut c = c.unwrap_or_default();
+        c.voice = Some(cfg).filter(|v| *v != crate::voice::VoiceConfig::default());
+        crate::config::save(&c)
+    });
+    let mut out = voice_json(&st);
+    match saved {
+        Ok(path) => out["saved"] = json!(path.display().to_string()),
+        Err(e) => out["save_error"] = json!(e),
+    }
+    Ok(Json(out))
+}
+
+#[derive(Deserialize)]
+struct TranscribeQuery {
+    /// Context for spelling: the text before the cursor, names in view.
+    #[serde(default)]
+    prompt: Option<String>,
+}
+
+/// A push-to-talk recording (16 kHz mono WAV) → its text.
+async fn transcribe(State(st): State<Arc<AppState>>, Query(q): Query<TranscribeQuery>, body: axum::body::Bytes) -> ApiResult {
+    if body.len() < 44 || &body[..4] != b"RIFF" {
+        return Err(fail(StatusCode::BAD_REQUEST, "expected a WAV recording"));
+    }
+    let cfg = st.voice.lock().unwrap().clone();
+    let key = voice_key(&st, &cfg);
+    let text = crate::voice::transcribe(&cfg, key.as_ref(), body.to_vec(), q.prompt.as_deref()).await.map_err(|e| fail(StatusCode::BAD_GATEWAY, e))?;
+    Ok(Json(json!({ "text": text })))
+}
+
+/// Try the provider with half a second of silence: reachable, key accepted.
+async fn test_voice(State(st): State<Arc<AppState>>) -> ApiResult {
+    let cfg = st.voice.lock().unwrap().clone();
+    let key = voice_key(&st, &cfg);
+    let text = crate::voice::transcribe(&cfg, key.as_ref(), crate::voice::silence_wav(), None).await.map_err(|e| fail(StatusCode::BAD_GATEWAY, e))?;
+    Ok(Json(json!({ "ok": true, "text": text })))
 }
 
 /// The Claude Code session, when it opened this review.

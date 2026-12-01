@@ -12,6 +12,8 @@ const dark = rest.includes('--dark');
 const profile = mkdtempSync(join(tmpdir(), 'rm-chrome-'));
 const chrome = spawn(process.env.CHROME || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', [
   '--headless=new', '--remote-debugging-port=0', `--user-data-dir=${profile}`, '--no-first-run', '--disable-gpu',
+  // a fake microphone (a beep), allowed without asking: for dictation
+  '--use-fake-ui-for-media-stream', '--use-fake-device-for-media-stream',
   '--window-size=1500,950', 'about:blank',
 ], { stdio: ['ignore', 'ignore', 'pipe'] });
 const wsUrl = await new Promise((ok, bad) => {

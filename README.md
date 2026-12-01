@@ -41,6 +41,8 @@ head commit — or just at your **local changes**, and it opens a local web UI:
 - **switch engine, model and reasoning effort** from the header while you review, and
   sign in to Codex, Claude Code or Anthropic there (see
   [Switching engines](#switching-engines-while-you-review));
+- **dictate** into any text box: hold Ctrl+Space and speak, through a local Whisper
+  server or OpenAI (see [Voice](#voice-dictation));
 - **fold `#[cfg(test)]` modules** in diffs and the file viewer — boundaries come
   from rust-analyzer's symbol tree (text scanning only as fallback); test-only
   hunks collapse to one bar, folds remember their state per PR;
@@ -317,6 +319,38 @@ conversation so far.
 | `--mcp` | | run as Claude Code's MCP server (Claude Code starts it; see [Claude Code](#claude-code-the-session-that-opened-the-review)) |
 | `--update` | | install the latest release now (installer installs), then exit |
 | `--no-update` | | skip the check for a newer release (also `REVIEW_MASTER_NO_UPDATE=1`) |
+
+## Voice: dictation
+
+Hold **Ctrl+Space** in any text box — chat, a draft comment, the review summary —
+speak, release: the words go in at the cursor, ready to edit. The browser records and
+sends 16 kHz mono WAV; review-master passes it to the speech-to-text provider chosen with
+the **voice** chip in the header (saved under `[voice]` in the configuration):
+
+- **Local Whisper** — a Whisper server you run; the audio stays on your machine. Any
+  OpenAI-compatible transcription endpoint works; with
+  [whisper.cpp](https://github.com/ggml-org/whisper.cpp):
+
+  ```sh
+  git clone --depth 1 https://github.com/ggml-org/whisper.cpp && cd whisper.cpp
+  cmake -B build && cmake --build build -j --target whisper-server
+  sh ./models/download-ggml-model.sh base.en      # 148 MB; small.en is more accurate, slower
+  ./build/bin/whisper-server -m models/ggml-base.en.bin --port 8080 --inference-path /v1/audio/transcriptions
+  ```
+
+  and `http://127.0.0.1:8080/v1` as the server in the Voice dialog (the default). An
+  11-second sentence takes well under a second with `base.en` on an ordinary CPU; no
+  ffmpeg is needed, the recording already is WAV.
+- **OpenAI** — `gpt-transcribe` (or another model you name); the audio goes to OpenAI.
+  The key is the one entered in the Voice dialog, else the OpenAI engine's key when that
+  engine talks to OpenAI itself (a key for another server is never sent to OpenAI), else
+  the API key Codex is signed in with (`codex login --with-api-key`). A Codex signed in
+  with ChatGPT cannot transcribe: its realtime voice requires API-key sign-in, and its
+  models take no audio.
+
+**Save & test** in the dialog sends half a second of silence to check the provider
+answers. The text before the cursor and the current file's path go along as a prompt,
+which helps with names and identifiers.
 
 ## Markdown files
 
