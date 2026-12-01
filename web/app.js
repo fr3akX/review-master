@@ -51,6 +51,7 @@ const S = {
   scopePop: null, // open "N excluded" restore popover
   engineDlg: null, // open engine dialog (engine, model, effort, sign-in)
   voice: { settings: null, rec: null, dlg: null }, // dictation: provider settings, the recording in progress, the open Voice dialog
+  live: null, // the live voice conversation: { phase, pc, stream, audio, captions, requests, muted, voice }
   io: null, // IntersectionObserver that lazily loads diffs
   sym: null, // { el } — open symbol (LSP) popup
   foldOverrides: new Map(), // "path|foldKey" → open: per-fold choices since the last tests-toggle flip (persisted)
@@ -438,6 +439,7 @@ function connectEvents() {
     if (ev.type === 'change') applyChange(ev);
     else if (ev.type === 'permission') addPermission(ev.prompt);
     else if (ev.type === 'permission-done') dropPermission(ev.request_id);
+    else if (ev.type.startsWith('live-')) liveEvent(ev);
     else if (ev.type === 'stopped') S.events.close();
   };
 }
@@ -689,7 +691,8 @@ function closeVoiceDialog() {
 function toggleVoiceDialog() {
   if (S.voice.dlg) return closeVoiceDialog();
   const s = S.voice.settings || { defaults: {} };
-  const d = S.voice.dlg = { provider: s.provider || null };
+  const lv = s.live || { voices: {}, default_voices: {} };
+  const d = S.voice.dlg = { provider: s.provider || null, live: lv.sign_in || 'codex' };
   const field = (label, input) => h('label', { class: 'engine-field voice-field' }, h('span', { class: 'engine-label' }, label), input);
   d.url = h('input', { class: 'engine-input', type: 'text', spellcheck: 'false', 'aria-label': 'Whisper server URL', placeholder: s.defaults.whisper_url || '' });
   d.url.value = s.url || '';
@@ -706,10 +709,27 @@ function toggleVoiceDialog() {
     h('div', { class: 'hint' }, 'A Whisper server you run, OpenAI-compatible: whisper.cpp\'s ',
       h('code', {}, 'whisper-server -m ggml-base.en.bin --port 8080 --inference-path /v1/audio/transcriptions'), '. Audio stays on this machine.'));
   d.openaiBox = h('div', {}, field('API key', d.key), h('div', { class: 'hint' }, 'Audio is sent to OpenAI.'));
+  d.voiceSel = h('select', { class: 'engine-input', 'aria-label': 'Live voice' });
+  const fillVoices = keep => {
+    const list = lv.voices[d.live] || [];
+    d.voiceSel.replaceChildren(...list.map(v => h('option', { value: v }, v[0].toUpperCase() + v.slice(1))));
+    d.voiceSel.value = list.includes(keep) ? keep : lv.default_voices[d.live];
+  };
+  fillVoices(lv.voice);
+  const liveRadio = (value, label, note) => h('label', { class: 'radio' },
+    h('input', { type: 'radio', name: 'live-sign-in', value, checked: d.live === value, onchange: () => { d.live = value; fillVoices(d.voiceSel.value); renderVoiceFields(); } }),
+    h('span', { class: 'radio-text' }, h('strong', {}, label), h('span', { class: 'dim' }, note)));
+  const liveBox = h('div', { class: 'voice-section' },
+    h('h3', {}, 'Live conversation'),
+    h('div', { class: 'hint' }, 'Click ', h('strong', {}, 'Live'), ' in the header and talk. GPT-Live hands what you ask to the engine and reads its answers aloud; the engine can also leave draft comments, open files and mark them viewed.'),
+    h('div', { class: 'radios' },
+      liveRadio('codex', 'Codex sign-in', 'your ChatGPT plan, the way Codex uses it (codex login)'),
+      liveRadio('openai', 'OpenAI API key', 'gpt-live-1.1, billed per minute')),
+    field('Voice', d.voiceSel));
   d.modelBox = field('Model', d.model);
   const renderVoiceFields = () => {
     d.whisperBox.hidden = d.provider !== 'whisper';
-    d.openaiBox.hidden = d.provider !== 'openai';
+    d.openaiBox.hidden = d.provider !== 'openai' && d.live !== 'openai';
     d.modelBox.hidden = !d.provider;
     d.model.placeholder = d.provider === 'openai' ? s.defaults.openai_model || '' : 'the one the server loaded';
   };
@@ -720,12 +740,13 @@ function toggleVoiceDialog() {
       h('div', { class: 'drawer-head' }, h('h2', {}, 'Voice'), h('span', { class: 'spacer' }),
         h('button', { class: 'icon-btn', 'aria-label': 'Close', onclick: closeVoiceDialog }, '×')),
       h('div', { class: 'engine-body' },
-        h('div', { class: 'hint' }, 'Dictation: hold ', h('kbd', {}, 'Ctrl'), '+', h('kbd', {}, 'Space'), ' in a text box, speak, release — the text goes in at the cursor.'),
+        h('h3', {}, 'Dictation'),
+        h('div', { class: 'hint' }, 'Hold ', h('kbd', {}, 'Ctrl'), '+', h('kbd', {}, 'Space'), ' in a text box, speak, release — the text goes in at the cursor.'),
         h('div', { class: 'radios' },
           radio(null, 'Off', ''),
           radio('whisper', 'Local Whisper', 'a Whisper server on this machine'),
           radio('openai', 'OpenAI', 'gpt-transcribe')),
-        d.whisperBox, d.openaiBox, d.modelBox, d.result, d.error,
+        d.whisperBox, d.modelBox, liveBox, d.openaiBox, d.result, d.error,
         h('div', { class: 'engine-actions' }, h('span', { class: 'spacer' }),
           h('button', { class: 'btn', type: 'button', onclick: closeVoiceDialog }, 'Cancel'), d.test, d.save))));
   renderVoiceFields();
@@ -734,7 +755,7 @@ function toggleVoiceDialog() {
 
 async function saveVoice(test) {
   const d = S.voice.dlg;
-  const body = { provider: d.provider, url: d.url.value.trim() || null, model: d.model.value.trim() || null };
+  const body = { provider: d.provider, url: d.url.value.trim() || null, model: d.model.value.trim() || null, live: d.live, live_voice: d.voiceSel.value };
   if (d.key.value.trim()) body.api_key = d.key.value.trim();
   d.error.textContent = '';
   d.result.textContent = '';
@@ -763,6 +784,227 @@ async function saveVoice(test) {
     d.error.textContent = e.message;
   }
 }
+
+// ───────────── voice: live conversation ─────────────
+// A spoken conversation through GPT-Live. This page holds the audio (a WebRTC peer:
+// microphone and speaker); review-master signals the call, hands what is asked to the
+// engine and relays the conversation here as live-* events: captions, requests, answers
+// and the steps the engine took. Draft comments are saved by the server; opening files,
+// moving between them and marking them viewed happen here. What is on screen goes to the
+// server, so "this function" means what the reviewer is looking at.
+
+const LIVE_LINES = 10;
+
+function renderLiveButton() {
+  const b = $('#btn-live');
+  b.classList.toggle('on', !!S.live);
+  b.textContent = S.live ? '● Live' : 'Live';
+  b.title = S.live ? 'Hang up the live conversation' : 'Talk about the change: a live voice conversation (GPT-Live) whose requests go to the engine';
+}
+
+const toggleLive = () => (S.live ? stopLive() : startLive());
+
+// Resolves once ICE gathering is complete, or after `ms`: the offer then carries the
+// candidates, as GPT-Live expects.
+const iceGathered = (pc, ms) => new Promise(resolve => {
+  if (pc.iceGatheringState === 'complete') return resolve();
+  const done = () => {
+    clearTimeout(timer);
+    pc.removeEventListener('icegatheringstatechange', check);
+    resolve();
+  };
+  const check = () => pc.iceGatheringState === 'complete' && done();
+  const timer = setTimeout(done, ms);
+  pc.addEventListener('icegatheringstatechange', check);
+});
+
+async function startLive() {
+  const L = S.live = { phase: 'connecting', captions: [], requests: new Map(), muted: false, voice: null, lastView: null, viewTimer: null };
+  renderLive();
+  try {
+    L.stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+    if (S.live !== L) return closePeer(L);
+    L.pc = new RTCPeerConnection();
+    L.audio = new Audio();
+    L.audio.autoplay = true;
+    L.pc.ontrack = e => { L.audio.srcObject = e.streams[0] || new MediaStream([e.track]); };
+    for (const t of L.stream.getAudioTracks()) L.pc.addTrack(t, L.stream);
+    L.dc = L.pc.createDataChannel('oai-events');
+    L.pc.addEventListener('connectionstatechange', () => {
+      if (S.live === L && ['failed', 'closed'].includes(L.pc.connectionState)) endLive('the audio connection dropped');
+    });
+    await L.pc.setLocalDescription(await L.pc.createOffer());
+    await iceGathered(L.pc, 3000);
+    const r = await api('POST', '/api/live/start', { sdp: L.pc.localDescription.sdp }, true);
+    if (S.live !== L) {
+      fetch('/api/live/stop', { method: 'POST' }).catch(() => {}); // hung up while it connected
+      return closePeer(L);
+    }
+    await L.pc.setRemoteDescription({ type: 'answer', sdp: r.sdp });
+    Object.assign(L, { phase: 'listening', voice: r.voice });
+    for (const [type, fn, capture] of LIVE_LISTENERS) document.addEventListener(type, fn, capture);
+    sendLiveView();
+    renderLive();
+  } catch (err) {
+    if (S.live === L) endLive(err.message || String(err));
+    else closePeer(L);
+  }
+}
+
+function closePeer(L) {
+  clearTimeout(L.viewTimer);
+  if (L.pc) L.pc.close();
+  if (L.stream) L.stream.getTracks().forEach(t => t.stop());
+  if (L.audio) L.audio.srcObject = null;
+}
+
+function endLive(error) {
+  const L = S.live;
+  if (!L) return;
+  S.live = null;
+  for (const [type, fn, capture] of LIVE_LISTENERS) document.removeEventListener(type, fn, capture);
+  closePeer(L);
+  renderLive();
+  if (error) toast(`Live conversation ended: ${error}`, 'error', 10000);
+}
+
+function stopLive() {
+  fetch('/api/live/stop', { method: 'POST' }).catch(() => {});
+  endLive(null);
+}
+
+function toggleLiveMute() {
+  const L = S.live;
+  if (!L || !L.stream) return;
+  L.muted = !L.muted;
+  L.stream.getAudioTracks().forEach(t => { t.enabled = !L.muted; });
+  renderLive();
+}
+
+// A caption line, new or updated in place (a turn grows as it is transcribed).
+function liveLine(L, key, kind, who, text, thread = null) {
+  const line = L.captions.find(c => c.key === key);
+  if (line) Object.assign(line, { kind, who, text, thread });
+  else L.captions.push({ key, kind, who, text, thread });
+  if (L.captions.length > LIVE_LINES) L.captions.splice(0, L.captions.length - LIVE_LINES);
+}
+
+function liveEvent(ev) {
+  const L = S.live;
+  if (ev.type === 'live-end') return L && L.phase !== 'connecting' && endLive(ev.error || null);
+  if (!L) return;
+  if (ev.type === 'live-transcript') {
+    liveLine(L, `${ev.role}:${ev.turn}`, ev.role, ev.role === 'user' ? 'You' : 'Voice', ev.text);
+  } else if (ev.type === 'live-request') {
+    L.requests.set(ev.id, { text: ev.text, done: false });
+    liveLine(L, `req:${ev.id}`, 'request', 'Engine', `working on: ${ev.text}`);
+  } else if (ev.type === 'live-answer') {
+    const r = L.requests.get(ev.id);
+    if (r) r.done = true;
+    if (ev.error) {
+      liveLine(L, `req:${ev.id}`, 'error', 'Engine', ev.error);
+    } else {
+      const notes = (ev.actions || []).map(a => a.note || a.error).filter(Boolean);
+      liveLine(L, `req:${ev.id}`, 'answer', 'Engine', [ev.spoken, ...notes].join(' · '), ev.thread);
+      runLiveActions(ev.actions || []);
+      refreshThreads().catch(() => {});
+      if (S.drawer === 'chat' && S.chat.threadId === ev.thread) reloadThread(ev.thread).catch(() => {});
+    }
+  } else if (ev.type === 'live-notice') {
+    toast(ev.text, 'warn', 8000);
+  }
+  renderLive();
+}
+
+// The engine's steps that happen in the page; comments are drafts the server saved.
+async function runLiveActions(actions) {
+  let drafted = false;
+  for (const a of actions) {
+    if (a.error) continue;
+    if (a.type === 'comment') drafted = true;
+    else if (a.type === 'open') {
+      if (a.line) await revealLine(a.path, 'RIGHT', a.line);
+      else if (S.files.has(a.path)) jumpToFile(S.files.get(a.path));
+      else await openViewer(a.path);
+    } else if (a.type === 'next_file' || a.type === 'previous_file') {
+      stepFile(a.type === 'next_file' ? 1 : -1);
+    } else if (a.type === 'viewed') {
+      const fs = a.path ? S.files.get(a.path) : S.current;
+      if (fs) setViewed(fs, true);
+    }
+  }
+  if (drafted) await refreshDrafts().catch(() => {});
+  scheduleLiveView();
+}
+
+function renderLive() {
+  renderLiveButton();
+  const box = $('#live-panel');
+  const L = S.live;
+  box.hidden = !L;
+  if (!L) return box.replaceChildren();
+  const working = [...L.requests.values()].some(r => !r.done);
+  const phase = L.phase === 'connecting' ? 'Connecting…' : L.muted ? 'Muted' : working ? 'The engine is working…' : 'Listening';
+  const lines = L.captions.map(c => h('div', { class: `live-line live-${c.kind}` },
+    h('span', { class: 'live-who' }, c.who),
+    c.thread != null
+      ? h('button', { class: 'link-btn live-text', title: 'Open the conversation in Chat', onclick: () => openThread(c.thread) }, c.text)
+      : h('span', { class: 'live-text' }, c.text)));
+  const captions = h('div', { class: 'live-captions' }, ...(lines.length ? lines : [h('div', { class: 'dim' }, L.phase === 'connecting' ? 'Starting the call…' : 'Say something: ask about the change, or ask for a comment.')]));
+  box.replaceChildren(
+    h('div', { class: 'live-head' },
+      h('span', { class: `live-dot${L.phase === 'connecting' ? ' connecting' : working ? ' working' : ''}` }),
+      h('strong', {}, 'Live'),
+      h('span', { class: 'dim' }, phase),
+      L.voice && h('span', { class: 'dim' }, `· ${L.voice}`),
+      h('span', { class: 'spacer' }),
+      h('button', { class: 'btn small', type: 'button', disabled: L.phase === 'connecting', onclick: toggleLiveMute }, L.muted ? 'Unmute' : 'Mute'),
+      h('button', { class: 'btn small danger', type: 'button', onclick: stopLive }, 'Hang up')),
+    captions);
+  captions.scrollTop = captions.scrollHeight;
+}
+
+// What is on screen, for the engine: the file in view (diff or viewer), the lines
+// showing, and the selection.
+function liveView() {
+  const fs = S.current;
+  const pane = S.viewer ? S.viewer.pane : fs && fs.pane;
+  const path = S.viewer ? S.viewer.path : fs ? fs.path : null;
+  let first = null;
+  let last = null;
+  if (pane) {
+    for (const [key, tr] of pane.rows) {
+      if (!key.startsWith('RIGHT:') || !tr.isConnected) continue;
+      const r = tr.getBoundingClientRect();
+      if (r.height === 0 || r.bottom < 0 || r.top > innerHeight) continue;
+      const n = Number(key.slice(6));
+      if (first == null || n < first) first = n;
+      if (last == null || n > last) last = n;
+    }
+  }
+  const s = S.sel;
+  const selection = s && s.pane ? { path: s.pane.path, side: s.side, start: s.start, line: s.line, snippet: s.snippet } : null;
+  return { path, viewer: !!S.viewer, first, last, selection };
+}
+
+function sendLiveView() {
+  const L = S.live;
+  if (!L || L.phase === 'connecting') return;
+  const body = JSON.stringify(liveView());
+  if (body === L.lastView) return;
+  L.lastView = body;
+  fetch('/api/live/view', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body }).catch(() => {});
+}
+
+function scheduleLiveView() {
+  const L = S.live;
+  if (!L) return;
+  clearTimeout(L.viewTimer);
+  L.viewTimer = setTimeout(sendLiveView, 300);
+}
+
+// Whatever moves the view while a call runs: scrolling (any scroller), selecting, clicks, keys.
+const LIVE_LISTENERS = [['scroll', scheduleLiveView, true], ['selectionchange', scheduleLiveView, false], ['mouseup', scheduleLiveView, false], ['keyup', scheduleLiveView, false]];
 
 async function applyChange(ev) {
   let info;
@@ -3659,10 +3901,10 @@ function renderThreadList() {
   list.replaceChildren(...S.threads.map(t =>
     h('div', { class: `thread-row${t.id === S.chat.threadId ? ' on' : ''}` },
       h('button', { class: 'thread-item', onclick: () => openThread(t.id) },
-        h('span', { class: 'thread-anchor' }, anchorText(t.anchor)),
+        h('span', { class: 'thread-anchor' }, t.voice ? 'Voice conversation' : anchorText(t.anchor)),
         h('span', { class: 'count' }, t.messages),
         h('span', { class: 'thread-last' }, t.last)),
-      h('button', { class: 'icon-btn', title: 'Delete conversation', 'aria-label': `Delete conversation about ${anchorText(t.anchor)}`, onclick: () => deleteThread(t) }, '×'))));
+      h('button', { class: 'icon-btn', title: 'Delete conversation', 'aria-label': `Delete conversation about ${t.voice ? 'voice' : anchorText(t.anchor)}`, onclick: () => deleteThread(t) }, '×'))));
 }
 
 async function deleteThread(t) {
@@ -3735,7 +3977,7 @@ function renderConvo() {
       class: 'anchor-chip', title: 'Jump to code',
       onclick: () => revealLine(anchor.path, anchor.side || 'RIGHT', anchor.start ?? anchor.line, anchor.start != null ? anchor.line : null),
     }, anchorText(anchor))
-    : h('span', { class: 'anchor-chip whole' }, 'Whole PR');
+    : h('span', { class: 'anchor-chip whole' }, t && t.voice ? 'Voice conversation' : 'Whole PR');
   const draftBtn = c.threadId != null && h('button', {
     class: 'btn small', disabled: !(anchor && lastAnswer),
     title: anchor ? 'Prefill a comment at the anchor with the last answer' : 'This thread has no code anchor',
@@ -4569,6 +4811,9 @@ function wire() {
   $('#btn-help').addEventListener('click', toggleHelp);
   $('#engine-chip').addEventListener('click', toggleEngineDialog);
   $('#voice-chip').addEventListener('click', toggleVoiceDialog);
+  $('#btn-live').addEventListener('click', toggleLive);
+  // A call must not outlive its page: the browser end of the audio goes with it.
+  window.addEventListener('pagehide', () => { if (S.live) navigator.sendBeacon('/api/live/stop'); });
 
   const filter = $('#file-filter');
   const setFilter = value => {

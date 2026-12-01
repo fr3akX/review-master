@@ -136,6 +136,14 @@ impl Codex {
         Ok(codex)
     }
 
+    /// Have Codex refresh its ChatGPT sign-in now; it rewrites `auth.json` itself, so
+    /// review-master never refreshes the token behind Codex's back (a refresh replaces
+    /// the refresh token: two refreshing clients would sign one of them out).
+    pub async fn refresh_sign_in(bin: &str, cwd: &Path) -> Result<(), String> {
+        let codex = Codex::start(CodexConfig { bin: bin.to_owned(), model: None, timeout: REQUEST_TIMEOUT }, cwd).await?;
+        codex.request("account/read", json!({ "refreshToken": true })).await.map(drop)
+    }
+
     pub fn model(&self) -> Option<&str> {
         self.cfg.model.as_deref()
     }

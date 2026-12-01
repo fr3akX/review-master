@@ -325,9 +325,10 @@ impl Engine {
             Engine::Anthropic(c) => c.turn(session, prompt, schema, effort, cancel, progress).await?,
             Engine::OpenAi(c) => c.turn(session, prompt, schema, effort, cancel, progress).await?,
             Engine::Session(link) => {
-                // chat, summary or flows: what the answer schema asks for.
+                // chat, voice, summary or flows: what the answer schema asks for.
                 let kind = match schema["required"][0].as_str() {
                     Some("answer") | None => "chat",
+                    Some("spoken") => "voice",
                     Some(other) => other,
                 };
                 let answer = link.turn(kind, session, prompt, schema, cancel, progress).await?;

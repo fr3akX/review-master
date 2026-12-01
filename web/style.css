@@ -247,6 +247,37 @@ button.chip.engine:hover { border-color: var(--fg-faint); color: var(--fg); }
 .voice-field { margin-bottom: 4px; }
 .voice-box .hint code { font-size: 11px; overflow-wrap: anywhere; }
 .voice-result:empty { display: none; }
+.voice-box h3 { margin: 4px 0 0; font-size: 13px; }
+.voice-section { display: flex; flex-direction: column; gap: 10px; padding-top: 10px; border-top: 1px solid var(--border-soft); }
+#btn-live.on { border-color: var(--red); color: var(--red); }
+/* live conversation: bottom centre, above the page */
+.live-panel {
+  position: fixed;
+  bottom: 16px;
+  left: 50%;
+  z-index: 60;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: min(560px, calc(100vw - 32px));
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--panel);
+  box-shadow: var(--shadow);
+  font-size: 13px;
+  transform: translateX(-50%);
+}
+.live-head { display: flex; align-items: center; gap: 8px; }
+.live-dot { width: 10px; height: 10px; border-radius: 50%; background: var(--red); }
+.live-dot.connecting { background: var(--fg-faint); }
+.live-dot.working { background: var(--amber); }
+.live-captions { display: flex; flex-direction: column; gap: 3px; max-height: 180px; overflow-y: auto; }
+.live-line { display: flex; gap: 8px; line-height: 1.4; }
+.live-who { flex: none; width: 52px; color: var(--fg-faint); font-size: 12px; }
+.live-text { min-width: 0; overflow-wrap: anywhere; text-align: left; }
+.live-request .live-text, .live-answer .live-text { color: var(--fg-dim); }
+.live-error .live-text { color: var(--red); }
 /* dictation in progress: bottom centre, above the page */
 .voice-pill {
   position: fixed;

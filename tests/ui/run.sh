@@ -8,11 +8,18 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/../.." && pwd)
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/review-master-ui.XXXXXX")
 UI_PORT=${UI_PORT:-17981}
-ENGINE_PORT=${ENGINE_PORT:-18765}
+export ENGINE_PORT=${ENGINE_PORT:-18765}
 export FAKE_GH_REPO=$WORK/demo FAKE_GH_OUT=$WORK/out/review.json SHOTS=$WORK/shots
 # Its own config dir: the engine dialog writes the configuration.
 export PATH=$HERE/bin:$PATH OPENAI_API_KEY= OPENAI_MODEL= XDG_CONFIG_HOME=$WORK/config
-mkdir -p "$WORK/out" "$SHOTS"
+mkdir -p "$WORK/out" "$SHOTS" "$WORK/codex"
+# Live voice: a fake Codex ChatGPT sign-in, and the fake GPT-Live (fake-openai.mjs) in
+# place of ChatGPT's and OpenAI's servers.
+export CODEX_HOME=$WORK/codex REVIEW_MASTER_LIVE_CHATGPT_URL=http://127.0.0.1:$ENGINE_PORT/chatgpt \
+  REVIEW_MASTER_LIVE_OPENAI_URL=http://127.0.0.1:$ENGINE_PORT/v1
+b64url() { base64 | tr -d '\n=' | tr '+/' '-_'; }
+printf '{"tokens":{"access_token":"%s.%s.unsigned","account_id":"acct_test"}}\n' \
+  "$(printf '{"alg":"none"}' | b64url)" "$(printf '{"exp":4102444800}' | b64url)" > "$CODEX_HOME/auth.json"
 SERVER=; ENGINE=; FAILED=0
 
 stop_server() { [ -n "$SERVER" ] && kill "$SERVER" 2>/dev/null && wait "$SERVER" 2>/dev/null; SERVER=; }
@@ -53,6 +60,7 @@ node "$HERE/fake-openai.mjs" "$ENGINE_PORT" > "$WORK/engine.log" 2>&1 &
 ENGINE=$!
 
 start_server pr;                               suite suite-main;            stop_server
+start_server live;                             suite suite-live;            stop_server
 FAKE_GH_COMMENTS_FAIL=1 start_server pr;       suite suite-restart --dark;  exited
 git -C "$WORK/demo" remote remove origin
 start_server local;                            suite suite-local;           exited

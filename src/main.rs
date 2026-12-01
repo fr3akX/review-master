@@ -16,6 +16,7 @@ mod engine;
 mod findings;
 mod flows;
 mod gitlab;
+mod live;
 mod local;
 mod login;
 mod lsp;

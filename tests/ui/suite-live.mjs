@@ -1,0 +1,126 @@
+// Live voice: a call through the fake GPT-Live (the way in Codex uses), with real WebRTC
+// between the page and a second peer the test plays; requests go to the fake engine.
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+let fails = 0;
+const check = (name, ok, extra = '') => { if (!ok) fails++; console.log(ok ? 'ok  ' : 'FAIL', name, ok ? '' : extra); };
+const fake = `http://127.0.0.1:${process.env.ENGINE_PORT}`;
+const state = async () => (await fetch(`${fake}/live-test/state`)).json();
+const send = (...events) => fetch(`${fake}/live-test/send`, { method: 'POST', body: JSON.stringify({ events }) });
+const liveLog = () => {
+  try { return readFileSync(join(dirname(process.env.FAKE_GH_OUT), 'live.log'), 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l)); } catch { return []; }
+};
+const config = () => readFileSync(join(process.env.XDG_CONFIG_HOME, 'review-master', 'config.toml'), 'utf8');
+const token = JSON.parse(readFileSync(join(process.env.CODEX_HOME, 'auth.json'), 'utf8')).tokens.access_token;
+const delegation = (id, text) => ({ type: 'delegation.created', item: { type: 'delegation', target: 'client', id, content: [{ type: 'input_text', text }] } });
+
+export default async page => {
+  const q = (fn, ...a) => page.eval(fn, ...a);
+  await page.waitFor(() => document.querySelectorAll('section.file table.code-table').length >= 3);
+
+  // ── settings: the Voice dialog's live section picks the sign-in and the voice
+  await q(() => document.querySelector('#voice-chip').click());
+  await page.waitFor(() => document.querySelector('.voice-box'));
+  const voiceSel = 'select[aria-label="Live voice"]';
+  const dlg = await q(sel => ({ signIn: document.querySelector('input[name="live-sign-in"]:checked').value, voice: document.querySelector(sel).value }), voiceSel);
+  check('live defaults: the Codex sign-in and its voice', dlg.signIn === 'codex' && dlg.voice === 'sol', JSON.stringify(dlg));
+  await q(() => document.querySelector('input[name="live-sign-in"][value="openai"]').click());
+  const api = await q(sel => ({ voice: document.querySelector(sel).value, key: !document.querySelector('.voice-box input[aria-label="OpenAI API key"]').closest('div').hidden }), voiceSel);
+  check('an API key sign-in offers its own voices and the key field', api.voice === 'marin' && api.key, JSON.stringify(api));
+  await q(sel => { document.querySelector('input[name="live-sign-in"][value="codex"]').click(); document.querySelector(sel).value = 'juniper'; }, voiceSel);
+  await q(() => [...document.querySelectorAll('.voice-box .btn')].find(b => b.textContent === 'Save').click());
+  await page.waitFor(() => !document.querySelector('.voice-box'));
+  check('the live voice is saved', /live_voice = "juniper"/.test(config()), config());
+
+  // ── a selected line gives "this" a meaning
+  await q(() => { const sec = [...document.querySelectorAll('section.file')].find(s => s.querySelector('.file-head').textContent.includes('cache.rs')); sec.querySelector('tr[data-new="17"] td.ln').scrollIntoView({ block: 'center' }); });
+  const pt = await q(() => { const sec = [...document.querySelectorAll('section.file')].find(s => s.querySelector('.file-head').textContent.includes('cache.rs')); const b = sec.querySelector('tr[data-new="17"]').cells[1].getBoundingClientRect(); return { x: b.x + b.width / 2, y: b.y + b.height / 2 }; });
+  await page.click(pt.x, pt.y);
+  check('line 17 selected', await q(() => S.sel && S.sel.line === 17));
+
+  // ── the call: review-master signals it; this page also plays GPT-Live's end of the audio
+  await q(() => document.querySelector('#btn-live').click());
+  const answered = await q(async fake => {
+    for (let i = 0; i < 100; i++) {
+      const r = await fetch(`${fake}/live-test/offer`);
+      if (r.status === 200) {
+        const { sdp } = await r.json();
+        const pc = window.__gptLive = new RTCPeerConnection();
+        const ctx = new AudioContext();
+        const tone = ctx.createOscillator();
+        const out = ctx.createMediaStreamDestination();
+        tone.connect(out);
+        tone.start();
+        for (const t of out.stream.getTracks()) pc.addTrack(t, out.stream);
+        await pc.setRemoteDescription({ type: 'offer', sdp });
+        await pc.setLocalDescription(await pc.createAnswer());
+        await new Promise(ok => {
+          pc.onicegatheringstatechange = () => pc.iceGatheringState === 'complete' && ok();
+          if (pc.iceGatheringState === 'complete') ok();
+          setTimeout(ok, 3000);
+        });
+        await fetch(`${fake}/live-test/answer`, { method: 'POST', body: JSON.stringify({ sdp: pc.localDescription.sdp }) });
+        return true;
+      }
+      await new Promise(ok => setTimeout(ok, 100));
+    }
+    return false;
+  }, fake);
+  check('the call was signaled with the page\'s offer', answered);
+  await page.waitFor(() => S.live && S.live.phase === 'listening', 15000);
+  await page.waitFor(() => S.live.pc.connectionState === 'connected', 10000);
+  check('the audio connects (WebRTC)', true);
+  const s1 = await state();
+  const sig = s1.signal || {};
+  check('signaled as Codex does, with Codex\'s ChatGPT sign-in',
+    sig.authorization === `Bearer ${token}` && sig.alpha === 'quicksilver=v2' && sig.originator === 'Codex Desktop' && sig.account === 'acct_test' &&
+    /^Codex Desktop\/\d+\.\d+\.\d+$/.test(sig.agent) && sig.query === '?intent=quicksilver&architecture=avas' && sig.sdp, JSON.stringify(sig));
+  check('the session: GPT-Live for Codex, the chosen voice, client delegation',
+    sig.session && sig.session.model === 'gpt-live-1.1-codex' && sig.session.audio.output.voice === 'juniper' && sig.session.delegation.type === 'client' && /review engine/.test(sig.session.instructions), JSON.stringify(sig.session));
+  check('the control socket is the call\'s, with the same sign-in', s1.open && s1.ws.path === '/v1/live/rtc_test1' && s1.ws.authorization === `Bearer ${token}`, JSON.stringify(s1.ws));
+
+  // ── the reviewer speaks; GPT-Live delegates with the request's text
+  await send(
+    { type: 'input_transcript.added', item: { text: 'Leave a nit' } },
+    { type: 'input_transcript.added', item: { text: 'Leave a nit comment here' } },
+    { type: 'output_transcript.added', item: { text: 'Sure, one' } },
+    { type: 'turn.done', turn: { role: 'user', transcript: 'Leave a nit comment here.' } },
+    { type: 'output_transcript.added', item: { text: 'Sure, one moment.' } },
+    delegation('item_t1', 'Leave a nit comment on the selected line'),
+  );
+  await page.waitFor(() => S.live && S.live.captions.some(c => c.kind === 'answer'), 10000);
+  const caps = await q(() => S.live.captions.map(c => `${c.who}: ${c.text}`));
+  check('captions: one line per turn, the request, the answer and what was done', JSON.stringify(caps) === JSON.stringify([
+    'You: Leave a nit comment here.',
+    'Voice: Sure, one moment.',
+    'Engine: I left a nit on the hit counter. · Drafted a nit comment on src/store/cache.rs:17',
+  ]), JSON.stringify(caps));
+  await page.waitFor(() => S.drafts.some(d => d.path === 'src/store/cache.rs' && d.line === 17 && d.severity === 'nit'), 5000);
+  check('the engine\'s comment is a draft on the line', true);
+  const seen = liveLog()[0] || {};
+  check('the engine heard the request with what is on screen and selected',
+    seen.first && seen.request === 'Leave a nit comment on the selected line' && seen.selected === 'src/store/cache.rs:17 (RIGHT side of the diff).' && /cache\.rs/.test(seen.onScreen), JSON.stringify(seen));
+  const said = (await state()).received.filter(e => e.type === 'delegation.context.append');
+  check('the answer goes back to GPT-Live to say', said.length === 1 && said[0].delegation_item_id === 'item_t1' && said[0].content[0].text === 'I left a nit on the hit counter.', JSON.stringify(said));
+
+  // ── a step in the page: the next file, in the same conversation
+  const from = await q(() => S.current && S.current.path);
+  await send(delegation('item_t2', 'Go to the next file'));
+  await page.waitFor(() => S.live.captions.filter(c => c.kind === 'answer').length === 2, 10000);
+  await page.waitFor(f => S.current && S.current.path !== f, 3000, from);
+  check('the page moves to the next file', true);
+  check('a follow-up continues the conversation', liveLog().length === 2 && !liveLog()[1].first, JSON.stringify(liveLog()));
+  await page.shot('live');
+
+  // ── the conversation is in Chat
+  await q(() => document.querySelector('#btn-chat').click());
+  await page.waitFor(() => [...document.querySelectorAll('.thread-anchor')].some(e => e.textContent === 'Voice conversation'));
+  check('Chat lists the voice conversation', true);
+
+  // ── hang up
+  await q(() => [...document.querySelectorAll('#live-panel .btn')].find(b => b.textContent === 'Hang up').click());
+  await page.waitFor(() => !S.live && document.querySelector('#live-panel').hidden && document.querySelector('#btn-live').textContent === 'Live');
+  await page.waitFor(async () => !(await (await fetch('/api/voice')).json()).live.active, 5000);
+  check('hanging up closes the session', (await state()).received.some(e => e.type === 'session.close'));
+  if (fails) throw new Error(fails + ' check(s) failed');
+};

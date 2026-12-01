@@ -43,6 +43,9 @@ head commit — or just at your **local changes**, and it opens a local web UI:
   [Switching engines](#switching-engines-while-you-review));
 - **dictate** into any text box: hold Ctrl+Space and speak, through a local Whisper
   server or OpenAI (see [Voice](#voice-dictation));
+- **talk about the change** in a live voice conversation: GPT-Live hands what you ask to
+  the engine and reads its answers aloud; the engine can also draft comments and move
+  through the files (see [Live conversation](#voice-live-conversation));
 - **fold `#[cfg(test)]` modules** in diffs and the file viewer — boundaries come
   from rust-analyzer's symbol tree (text scanning only as fallback); test-only
   hunks collapse to one bar, folds remember their state per PR;
@@ -345,12 +348,45 @@ the **voice** chip in the header (saved under `[voice]` in the configuration):
   The key is the one entered in the Voice dialog, else the OpenAI engine's key when that
   engine talks to OpenAI itself (a key for another server is never sent to OpenAI), else
   the API key Codex is signed in with (`codex login --with-api-key`). A Codex signed in
-  with ChatGPT cannot transcribe: its realtime voice requires API-key sign-in, and its
-  models take no audio.
+  with ChatGPT cannot transcribe dictation (its models take no audio); it does carry the
+  [live conversation](#voice-live-conversation).
 
 **Save & test** in the dialog sends half a second of silence to check the provider
 answers. The text before the cursor and the current file's path go along as a prompt,
 which helps with names and identifiers.
+
+## Voice: live conversation
+
+Click **Live** in the header and talk about the change, hands-free. GPT-Live, OpenAI's
+full-duplex voice model, holds the conversation (you can interrupt it) and hands every
+request about the code to review-master's engine, whichever is in use (Codex, Claude,
+your Claude Code session, …), together with what is on screen: the file, the lines
+showing and the selection, so "this function" is the one you are looking at. The
+engine's answer is read aloud; the full answer goes into a **Voice conversation** in Chat.
+Asked to, the engine also acts in the review:
+
+- leaves a **draft comment** (with a severity) on lines of the change — a draft, posted
+  only when you submit the review;
+- **opens** a file (at a line), goes to the **next** or **previous file**, marks a file
+  **viewed**.
+
+The panel at the bottom shows what was said, what the engine is working on and what it
+did; **Mute** silences the microphone, **Hang up** ends the call (so do closing the page
+and ten minutes of silence). Answers take as long as the engine does (Codex: 20–30
+seconds for a question about the code); GPT-Live says it is looking, and you can keep
+talking meanwhile.
+
+The browser holds the audio (WebRTC, with echo cancellation); review-master starts the
+call and keeps its control connection. How the call signs in, and the voice, are set in
+the Voice dialog's **Live conversation** section:
+
+- **Codex sign-in** (default) — the ChatGPT plan Codex is signed in with (`codex
+  login`), reached the way Codex Desktop starts its voice calls (model
+  `gpt-live-1.1-codex`). This is not a documented API: it can change or stop working
+  without notice. A token about to expire is refreshed by Codex itself (`codex
+  app-server`), so review-master never competes with Codex for it.
+- **OpenAI API key** — the public GPT-Live API (`gpt-live-1.1`, $0.05 a minute while
+  active), with the key from the same places as for dictation.
 
 ## Markdown files
 
@@ -521,9 +557,11 @@ in subgroups (`group/sub/project`) are fine.
 
 `cargo test` covers the Rust side. `tests/ui/run.sh` drives the real binary and
 web UI in headless Chrome against a demo repository, a fake `gh`, a fake `glab`, a fake
-`codex` sign-in, a fake engine and a fake Claude Code session (`fake-claude.mjs`, which
-drives `review-master --mcp` over stdio) — no network, nothing is posted (needs node ≥ 22
-and Chrome; `$CHROME` overrides the macOS default path, `--keep` leaves screenshots behind).
+`codex` sign-in, a fake engine, a fake GPT-Live (signaling and control socket; the page
+connects real WebRTC to a second peer) and a fake Claude Code session
+(`fake-claude.mjs`, which drives `review-master --mcp` over stdio) — no network, nothing
+is posted (needs node ≥ 22 and Chrome; `$CHROME` overrides the macOS default path,
+`--keep` leaves screenshots behind).
 
 ## Notes
 

@@ -40,6 +40,12 @@ pub struct VoiceConfig {
     /// OpenAI key for transcription when it should not come from elsewhere.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key: Option<String>,
+    /// Live voice: how a call signs in; absent: Codex's ChatGPT sign-in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live: Option<crate::live::SignIn>,
+    /// Live voice: the voice GPT-Live speaks with; absent: the sign-in's default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_voice: Option<String>,
 }
 
 /// Where an OpenAI key for transcription comes from, said in the UI.

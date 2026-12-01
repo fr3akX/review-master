@@ -65,6 +65,8 @@ pub struct AppState {
     login: Mutex<Option<Arc<login::LoginRun>>>,
     /// Speech to text for dictation (`[voice]`).
     voice: Mutex<crate::voice::VoiceConfig>,
+    /// The live voice call while one runs, and what the page shows (`/api/live/*`).
+    live: Mutex<LiveState>,
     /// The forge login (`gh` / `glab`), for own-request hints in the UI.
     pub viewer: Option<String>,
     pub lsp: Lsp,
@@ -186,6 +188,7 @@ impl AppState {
             switching: tokio::sync::Mutex::new(()),
             login: Mutex::new(None),
             voice: Mutex::new(voice),
+            live: Mutex::default(),
             viewer,
             lsp,
             drafts: Mutex::new(DraftStore::load(drafts_file)),
@@ -363,6 +366,9 @@ struct Thread {
     engine: Option<EngineKind>,
     /// (role, text)
     messages: Vec<(String, String)>,
+    /// A live voice conversation: requests spoken, answers read aloud.
+    #[serde(default)]
+    voice: bool,
     #[serde(skip)]
     busy: bool,
     /// The running turn's job, so any page can stop it.
@@ -501,6 +507,9 @@ pub async fn serve(listener: TcpListener, state: Arc<AppState>) -> std::io::Resu
         .route("/api/voice/test", post_to(test_voice))
         // A dictation is a WAV of up to a few minutes; OpenAI takes files up to 25 MB.
         .route("/api/voice/transcribe", post_to(transcribe).layer(axum::extract::DefaultBodyLimit::max(25 * 1024 * 1024)))
+        .route("/api/live/start", post_to(start_live))
+        .route("/api/live/stop", post_to(stop_live))
+        .route("/api/live/view", post_to(live_view))
         .with_state(state.clone());
     // A page on another site that resolves its name to 127.0.0.1 (DNS rebinding) must not
     // reach the API: on loopback, only `localhost` names are answered.
@@ -597,12 +606,21 @@ fn voice_key(st: &AppState, cfg: &crate::voice::VoiceConfig) -> Option<crate::vo
 }
 
 fn voice_json(st: &AppState) -> Value {
+    use crate::live::SignIn;
     let cfg = st.voice.lock().unwrap().clone();
     let key = voice_key(st, &cfg);
+    let sign_in = cfg.live.unwrap_or_default();
     json!({
         "provider": cfg.provider, "url": cfg.url, "model": cfg.model,
         "openai_key": key.map(|k| k.source),
         "defaults": { "whisper_url": crate::voice::WHISPER_DEFAULT_URL, "openai_model": crate::voice::OPENAI_DEFAULT_MODEL },
+        "live": {
+            "sign_in": sign_in,
+            "voice": sign_in.pick_voice(cfg.live_voice.as_deref()),
+            "voices": { "codex": SignIn::Codex.voices(), "openai": SignIn::Openai.voices() },
+            "default_voices": { "codex": SignIn::Codex.default_voice(), "openai": SignIn::Openai.default_voice() },
+            "active": st.live.lock().unwrap().call.is_some(),
+        },
     })
 }
 
@@ -621,6 +639,12 @@ struct VoiceRequest {
     /// Absent keeps the saved key, empty removes it.
     #[serde(default)]
     api_key: Option<String>,
+    /// Live voice's sign-in; absent keeps it.
+    #[serde(default)]
+    live: Option<crate::live::SignIn>,
+    /// Live voice's voice; absent keeps it, empty: the sign-in's default.
+    #[serde(default)]
+    live_voice: Option<String>,
 }
 
 /// Change the dictation settings; they are saved to the configuration for later runs.
@@ -636,6 +660,12 @@ async fn set_voice(State(st): State<Arc<AppState>>, Json(req): Json<VoiceRequest
         voice.model = clean(req.model);
         if let Some(key) = req.api_key {
             voice.api_key = clean(Some(key));
+        }
+        if let Some(sign_in) = req.live {
+            voice.live = Some(sign_in).filter(|s| *s != crate::live::SignIn::default());
+        }
+        if let Some(name) = req.live_voice {
+            voice.live_voice = clean(Some(name));
         }
         voice.clone()
     };
@@ -676,6 +706,442 @@ async fn test_voice(State(st): State<Arc<AppState>>) -> ApiResult {
     let key = voice_key(&st, &cfg);
     let text = crate::voice::transcribe(&cfg, key.as_ref(), crate::voice::silence_wav(), None).await.map_err(|e| fail(StatusCode::BAD_GATEWAY, e))?;
     Ok(Json(json!({ "ok": true, "text": text })))
+}
+
+// ---- voice: live calls ----------------------------------------------------------
+// A spoken conversation through GPT-Live (see `live.rs`): its requests run as engine
+// turns in one conversation, with what the page shows, and the answers go back to be
+// said; the engine can also act in the review (draft comments, navigation).
+
+/// A call idle this long (nobody spoke, nothing to answer) is hung up.
+const LIVE_IDLE: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+#[derive(Default)]
+struct LiveState {
+    /// Numbers calls, so a call that ends never clears its successor.
+    next: u64,
+    call: Option<LiveCall>,
+    /// What the page shows, as it last said.
+    view: Option<LiveView>,
+}
+
+struct LiveCall {
+    n: u64,
+    call: Arc<crate::live::Call>,
+    /// The conversation the requests go into (made by the first one).
+    thread: Option<u64>,
+}
+
+/// What the reviewer has on screen.
+#[derive(Clone, Default, Deserialize)]
+struct LiveView {
+    /// The file in view: its diff, or the file viewer (`viewer`).
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    viewer: bool,
+    /// Lines on screen, when known.
+    #[serde(default)]
+    first: Option<u64>,
+    #[serde(default)]
+    last: Option<u64>,
+    #[serde(default)]
+    selection: Option<LiveSelection>,
+}
+
+#[derive(Clone, Deserialize)]
+struct LiveSelection {
+    path: String,
+    side: String,
+    #[serde(default)]
+    start: Option<u64>,
+    line: u64,
+    #[serde(default)]
+    snippet: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct LiveStart {
+    /// The page's WebRTC offer: one audio track and an `oai-events` data channel.
+    sdp: String,
+}
+
+/// Start a live call for the page's peer. One at a time: a call already running
+/// (another tab, a reload) is hung up.
+async fn start_live(State(st): State<Arc<AppState>>, Json(req): Json<LiveStart>) -> ApiResult {
+    use crate::live::{Auth, SignIn};
+    if req.sdp.trim().is_empty() {
+        return Err(fail(StatusCode::BAD_REQUEST, "an SDP offer is required"));
+    }
+    let cfg = st.voice.lock().unwrap().clone();
+    let sign_in = cfg.live.unwrap_or_default();
+    let voice = sign_in.pick_voice(cfg.live_voice.as_deref());
+    let auth = match sign_in {
+        SignIn::Codex => {
+            let bin = st.engine_opts.lock().unwrap().codex.clone();
+            crate::live::codex_auth(&bin, &st.root).await.map_err(|e| fail(StatusCode::BAD_GATEWAY, e))?
+        }
+        SignIn::Openai => {
+            let key = voice_key(&st, &cfg).ok_or_else(|| fail(StatusCode::BAD_REQUEST, "no OpenAI API key for live voice: enter one in the Voice dialog"))?;
+            Auth::Key(key.value)
+        }
+    };
+    let (call, answer, events) = crate::live::start(auth, &req.sdp, crate::live::INSTRUCTIONS, voice).await.map_err(|e| fail(StatusCode::BAD_GATEWAY, e))?;
+    let call = Arc::new(call);
+    let n = {
+        let mut live = st.live.lock().unwrap();
+        if let Some(old) = live.call.take() {
+            old.call.hang_up();
+        }
+        live.next += 1;
+        live.call = Some(LiveCall { n: live.next, call: call.clone(), thread: None });
+        live.next
+    };
+    tokio::spawn(run_live(st.clone(), n, call, events));
+    Ok(Json(json!({ "sdp": answer, "sign_in": sign_in, "voice": voice })))
+}
+
+/// Hang up; the page hears `live-end` when the call is over.
+async fn stop_live(State(st): State<Arc<AppState>>) -> Json<Value> {
+    if let Some(c) = st.live.lock().unwrap().call.as_ref() {
+        c.call.hang_up();
+    }
+    Json(json!({}))
+}
+
+/// The page reports what is on screen, for the requests that follow.
+async fn live_view(State(st): State<Arc<AppState>>, Json(view): Json<LiveView>) -> Json<Value> {
+    st.live.lock().unwrap().view = Some(view);
+    Json(json!({}))
+}
+
+/// Relay one call to the page (`live-*` events) and queue its requests for the engine.
+async fn run_live(st: Arc<AppState>, n: u64, call: Arc<crate::live::Call>, mut events: tokio::sync::mpsc::UnboundedReceiver<crate::live::Incoming>) {
+    use crate::live::Incoming;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let pending = Arc::new(AtomicUsize::new(0));
+    let (work, queue) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(live_worker(st.clone(), n, call.clone(), queue, pending.clone()));
+    let page = |ev: Value| {
+        let _ = st.events.send(ev);
+    };
+    let idle = tokio::time::sleep(LIVE_IDLE);
+    tokio::pin!(idle);
+    loop {
+        let ev = tokio::select! {
+            ev = events.recv() => ev.unwrap_or(Incoming::Ended(None)),
+            _ = &mut idle => {
+                idle.as_mut().reset(tokio::time::Instant::now() + LIVE_IDLE);
+                if pending.load(Ordering::Relaxed) == 0 {
+                    page(json!({ "type": "live-notice", "text": "Hung up: nobody spoke for 10 minutes." }));
+                    call.hang_up();
+                }
+                continue;
+            }
+        };
+        match ev {
+            Incoming::Transcript { role, turn, text, done } => {
+                idle.as_mut().reset(tokio::time::Instant::now() + LIVE_IDLE);
+                page(json!({ "type": "live-transcript", "role": role, "turn": turn, "text": text, "done": done }));
+            }
+            Incoming::Delegation { id, text } => {
+                idle.as_mut().reset(tokio::time::Instant::now() + LIVE_IDLE);
+                pending.fetch_add(1, Ordering::Relaxed);
+                page(json!({ "type": "live-request", "id": id, "text": text }));
+                let _ = work.send((id, text));
+            }
+            Incoming::Notice(text) => page(json!({ "type": "live-notice", "text": text })),
+            Incoming::Ended(why) => {
+                let mut live = st.live.lock().unwrap();
+                if live.call.as_ref().is_some_and(|c| c.n == n) {
+                    live.call = None;
+                }
+                drop(live);
+                page(json!({ "type": "live-end", "error": why }));
+                return;
+            }
+        }
+    }
+}
+
+/// Answers a call's requests one after another (they share an engine session).
+async fn live_worker(
+    st: Arc<AppState>,
+    n: u64,
+    call: Arc<crate::live::Call>,
+    mut queue: tokio::sync::mpsc::UnboundedReceiver<(String, String)>,
+    pending: Arc<std::sync::atomic::AtomicUsize>,
+) {
+    while let Some((id, request)) = queue.recv().await {
+        let request = if request.trim().is_empty() { "(the request was not transcribed)".to_owned() } else { request };
+        match live_turn(&st, n, &request).await {
+            Ok(done) => {
+                call.answer(&id, &done.spoken);
+                let _ = st.events.send(json!({
+                    "type": "live-answer", "id": id, "thread": done.thread,
+                    "spoken": done.spoken, "answer": done.answer, "actions": done.actions,
+                }));
+            }
+            Err(e) => {
+                call.answer(&id, &format!("The review engine could not answer: {e}"));
+                let _ = st.events.send(json!({ "type": "live-answer", "id": id, "error": e }));
+            }
+        }
+        pending.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+fn voice_schema() -> Value {
+    let nullable = |kind: &str, description: &str| json!({ "type": [kind, "null"], "description": description });
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["spoken", "answer", "actions"],
+        "properties": {
+            "spoken": { "type": "string", "minLength": 1, "description": "what the voice says back: one to three short spoken sentences, plain words, no Markdown or code" },
+            "answer": { "type": "string", "description": "the full reply for the screen, concise Markdown citing path:line; empty when `spoken` says it all" },
+            "actions": {
+                "type": "array",
+                "description": "steps in the review page, in order; only those the reviewer asked for",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["type", "path", "line", "start", "side", "severity", "body"],
+                    "properties": {
+                        "type": { "type": "string", "enum": ["comment", "open", "next_file", "previous_file", "viewed"] },
+                        "path": nullable("string", "the file to comment on, open or mark viewed (viewed: null means the file on screen)"),
+                        "line": nullable("integer", "comment: last line of the commented lines; open: the line to show"),
+                        "start": nullable("integer", "comment: first line of a multi-line range, else null"),
+                        "side": { "type": ["string", "null"], "enum": ["RIGHT", "LEFT", null], "description": "comment: RIGHT for new or unchanged lines, LEFT for deleted ones" },
+                        "severity": { "type": ["string", "null"], "enum": ["blocker", "major", "minor", "nit", null] },
+                        "body": nullable("string", "comment: the review comment, Markdown"),
+                    }
+                }
+            }
+        }
+    })
+}
+
+#[derive(Deserialize)]
+struct VoiceAnswer {
+    spoken: String,
+    answer: String,
+    actions: Vec<VoiceAction>,
+}
+
+#[derive(Deserialize)]
+struct VoiceAction {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    line: Option<u64>,
+    #[serde(default)]
+    start: Option<u64>,
+    #[serde(default)]
+    side: Option<String>,
+    #[serde(default)]
+    severity: Option<String>,
+    #[serde(default)]
+    body: Option<String>,
+}
+
+const LIVE_RULES: &str = "\nThe reviewer is talking with a voice assistant in review-master's page. It hands you their \
+spoken requests and reads your `spoken` reply aloud. Requests are speech transcripts: expect misheard identifiers and \
+match them to the code. \"This change\" or \"the PR\" is the whole change under review; \"this\", \"here\" or \"this \
+function\" mean what is on screen or selected (said with each request). Investigate with the repository tools when the \
+shown context is not enough; cite `path:line` in `answer`.\n\
+Reply with `spoken`: what the assistant says, one to three short plain sentences for the ear (no Markdown, no code, no \
+paths spelled out: say \"the cache module\"; names and numbers in the sentences). `answer`: the full reply for the \
+screen, concise Markdown; empty when `spoken` says it all. `actions`: steps in the review page, only the ones the \
+reviewer asked for, unused fields null:\n\
+- `comment`: a draft review comment, posted only when the reviewer submits the review: `path`, `line` (and `start` \
+for a range), `side` RIGHT for new or unchanged lines or LEFT for deleted ones, `severity`, and `body` worded as review \
+feedback. Comment on lines of the change.\n\
+- `open`: show `path`, at `line` if given.\n\
+- `next_file`, `previous_file`: move through the changed files.\n\
+- `viewed`: mark `path` (null: the file on screen) as viewed.\n\
+Say in `spoken` what you did.\n";
+
+/// What the page shows, for a request: the file in view and the selection.
+fn view_block(st: &AppState, v: &LiveView) -> String {
+    let mut p = match &v.path {
+        Some(path) => {
+            let what = if v.viewer { "in the file viewer" } else { "its diff" };
+            let lines = match (v.first, v.last) {
+                (Some(a), Some(b)) => format!(", lines {a}-{b} on screen"),
+                _ => String::new(),
+            };
+            format!("\nOn screen: {path} ({what}{lines}).\n")
+        }
+        None => "\nOn screen: no file in particular.\n".to_owned(),
+    };
+    if let Some(s) = &v.selection {
+        let side = if s.side == "LEFT" { Side::Left } else { Side::Right };
+        let a = Anchor { path: s.path.clone(), start: s.start.filter(|&x| x != s.line), line: s.line, side };
+        p.push_str(&format!("Selected: {} ({} side of the diff).\n", a.location(), side.api()));
+        let hunks = anchored_hunks(&st.scope.lock().unwrap().model, &a);
+        if !hunks.is_empty() {
+            p.push_str(&format!("<diff-hunk>\n{hunks}</diff-hunk>\n"));
+        }
+        let window = file_window(st, &a);
+        if !window.is_empty() {
+            p.push_str(&format!("<head-file-excerpt>\n{window}</head-file-excerpt>\n"));
+        }
+        if let Some(snippet) = s.snippet.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let cut: String = snippet.chars().take(2000).collect();
+            p.push_str(&format!("The selected text:\n<selection>\n{cut}\n</selection>\n"));
+        }
+    }
+    p
+}
+
+/// A spoken request for the engine: the change and the rules on the conversation's first
+/// turn, then what is on screen now.
+fn live_prompt(st: &AppState, request: &str, first: bool) -> String {
+    let view = st.live.lock().unwrap().view.clone().unwrap_or_default();
+    let mut p = String::new();
+    if first {
+        p.push_str(&subject_block(st));
+        let scope = st.scope.lock().unwrap();
+        let list: Vec<String> = scope.model.files.iter().map(|f| format!("{} ({})", f.path, f.status.api())).collect();
+        p.push_str(&format!("\nChanged files: {}\n", list.join(", ")));
+        let out = st.out_of_scope(&scope);
+        drop(scope);
+        if !out.is_empty() {
+            p.push_str(&format!("\nExcluded from this review (the reviewer chose not to review them; ignore them): {}\n", out.join(", ")));
+        }
+        p.push_str(LIVE_RULES);
+    }
+    p.push_str(&view_block(st, &view));
+    p.push_str(&format!("\nSpoken request: {request}\n"));
+    p
+}
+
+/// Carry out the engine's page actions that happen here (draft comments); the page does
+/// the rest. Each comes back with a `note` saying what was done.
+fn apply_voice_actions(st: &AppState, actions: &[VoiceAction]) -> Vec<Value> {
+    let mut out = Vec::new();
+    for a in actions {
+        let path = a.path.as_deref().map(str::trim).filter(|p| !p.is_empty());
+        match a.kind.as_str() {
+            "comment" => {
+                let (Some(path), Some(line), Some(body)) = (path, a.line, a.body.as_deref().filter(|b| !b.trim().is_empty())) else {
+                    out.push(json!({ "type": "comment", "error": "a comment needs a path, a line and a text" }));
+                    continue;
+                };
+                let severity = a.severity.as_deref().filter(|s| ["blocker", "major", "minor", "nit"].contains(s)).unwrap_or("minor");
+                let side = if a.side.as_deref() == Some("LEFT") { "LEFT" } else { "RIGHT" };
+                let req = DraftRequest { id: None, path: path.to_owned(), line, start: a.start, side: side.to_owned(), severity: severity.to_owned(), body: body.to_owned() };
+                match save_draft(st, req) {
+                    Ok((id, problem)) => {
+                        let at = match a.start.filter(|&s| s != line) {
+                            Some(s) => format!("{path}:{}-{}", s.min(line), s.max(line)),
+                            None => format!("{path}:{line}"),
+                        };
+                        out.push(json!({
+                            "type": "comment", "path": path, "line": line, "draft": id, "problem": problem,
+                            "note": format!("Drafted a {severity} comment on {at}"),
+                        }));
+                    }
+                    Err((_, e)) => out.push(json!({ "type": "comment", "error": e })),
+                }
+            }
+            "open" => match path {
+                Some(path) => out.push(json!({ "type": "open", "path": path, "line": a.line, "note": format!("Opened {path}") })),
+                None => out.push(json!({ "type": "open", "error": "open needs a path" })),
+            },
+            "next_file" => out.push(json!({ "type": "next_file", "note": "Moved to the next file" })),
+            "previous_file" => out.push(json!({ "type": "previous_file", "note": "Moved to the previous file" })),
+            "viewed" => out.push(json!({ "type": "viewed", "path": path, "note": format!("Marked {} viewed", path.unwrap_or("the file on screen")) })),
+            _ => {}
+        }
+    }
+    out
+}
+
+struct LiveDone {
+    thread: u64,
+    spoken: String,
+    answer: String,
+    actions: Vec<Value>,
+}
+
+/// Run one spoken request in the call's conversation (made on the first, and anew when
+/// the engine changed since).
+async fn live_turn(st: &Arc<AppState>, n: u64, request: &str) -> Result<LiveDone, String> {
+    let engine = st.engine();
+    let kind = engine.kind();
+    let known = st.live.lock().unwrap().call.as_ref().filter(|c| c.n == n).and_then(|c| c.thread);
+    let existing = known.and_then(|id| st.threads.lock().unwrap().by_id.get(&id).map(|t| (id, t.session.clone(), t.engine == Some(kind), t.busy)));
+    let (thread_id, session, first) = match existing {
+        Some((.., true)) => return Err("the voice conversation is busy answering a typed question".into()),
+        Some((id, session, true, false)) => (id, session, false),
+        other => {
+            let session = engine.start_session("review-master: voice").await?;
+            let mut threads = st.threads.lock().unwrap();
+            let id = match other.map(|(id, ..)| id).filter(|id| threads.by_id.contains_key(id)) {
+                Some(id) => {
+                    if let Some(t) = threads.by_id.get_mut(&id) {
+                        t.session = session.clone();
+                        t.engine = Some(kind);
+                    }
+                    id
+                }
+                None => {
+                    threads.next += 1;
+                    let id = threads.next;
+                    let t = Thread { id, anchor: None, session: session.clone(), engine: Some(kind), messages: Vec::new(), voice: true, busy: false, job: None };
+                    threads.by_id.insert(id, t);
+                    id
+                }
+            };
+            drop(threads);
+            if let Some(c) = st.live.lock().unwrap().call.as_mut().filter(|c| c.n == n) {
+                c.thread = Some(id);
+            }
+            (id, session, true)
+        }
+    };
+    let job = new_job(&mut st.jobs.lock().unwrap());
+    {
+        let mut threads = st.threads.lock().unwrap();
+        if let Some(t) = threads.by_id.get_mut(&thread_id) {
+            t.busy = true;
+            t.job = Some(job.id);
+            t.messages.push(("user".to_owned(), request.to_owned()));
+        }
+        threads.save();
+    }
+    let mut prompt = live_prompt(st, request, first);
+    if kind == EngineKind::Session {
+        prompt.push_str(SESSION_CHAT_NOTE);
+    }
+    let effort = st.effort();
+    let out = engine.turn::<VoiceAnswer>(&session, &prompt, &voice_schema(), effort.as_deref(), &job.cancel, |line| job.push(line)).await;
+    let result = out.map(|o| {
+        let actions = apply_voice_actions(st, &o.answer.actions);
+        (o.answer, actions)
+    });
+    {
+        let mut threads = st.threads.lock().unwrap();
+        if let Some(t) = threads.by_id.get_mut(&thread_id) {
+            t.busy = false;
+            t.job = None;
+            if let Ok((a, actions)) = &result {
+                let mut text = if a.answer.trim().is_empty() { a.spoken.clone() } else { a.answer.clone() };
+                for note in actions.iter().filter_map(|x| x["note"].as_str().or(x["error"].as_str())) {
+                    text.push_str(&format!("\n- {note}"));
+                }
+                t.messages.push(("assistant".to_owned(), text));
+            }
+        }
+        threads.save();
+    }
+    job.finish(result.as_ref().map(|_| json!({})).map_err(Clone::clone));
+    let (a, actions) = result?;
+    Ok(LiveDone { thread: thread_id, spoken: a.spoken, answer: a.answer, actions })
 }
 
 /// The Claude Code session, when it opened this review.
@@ -1367,6 +1833,7 @@ async fn chat(State(st): State<Arc<AppState>>, Json(req): Json<ChatRequest>) -> 
                     messages: vec![("user".to_owned(), req.question.clone())],
                     busy: true,
                     job: None,
+                    voice: false,
                 },
             );
             (id, session, prompt)
@@ -1420,6 +1887,7 @@ async fn thread(State(st): State<Arc<AppState>>, Query(q): Query<ThreadQuery>) -
     Ok(Json(json!({
         "id": t.id,
         "anchor": t.anchor.as_ref().map(Anchor::json),
+        "voice": t.voice,
         "messages": messages,
         "busy": t.busy,
         "job": t.job,
@@ -1446,7 +1914,7 @@ async fn threads(State(st): State<Arc<AppState>>) -> Json<Value> {
         .into_iter()
         .map(|t| {
             let last = t.messages.last().map(|(_, text)| crate::engine::one_line(text, 80)).unwrap_or_default();
-            json!({ "id": t.id, "anchor": t.anchor.as_ref().map(Anchor::json), "messages": t.messages.len(), "last": last })
+            json!({ "id": t.id, "anchor": t.anchor.as_ref().map(Anchor::json), "voice": t.voice, "messages": t.messages.len(), "last": last })
         })
         .collect();
     Json(json!(out))
@@ -1540,9 +2008,11 @@ struct DraftRequest {
     body: String,
 }
 
-async fn upsert_draft(State(st): State<Arc<AppState>>, Json(req): Json<DraftRequest>) -> ApiResult {
+/// Save a draft, new or `id` rewritten (a range given end first is turned around). Also
+/// says why it will not anchor on the diff, if it will not; it is kept anyway.
+fn save_draft(st: &AppState, req: DraftRequest) -> Result<(u64, Option<String>), (StatusCode, String)> {
     if req.body.trim().is_empty() {
-        return Err(fail(StatusCode::BAD_REQUEST, "the comment is empty"));
+        return Err((StatusCode::BAD_REQUEST, "the comment is empty".into()));
     }
     let side = if req.side == "LEFT" { Side::Left } else { Side::Right };
     let start = req.start.filter(|&s| s != req.line);
@@ -1554,7 +2024,7 @@ async fn upsert_draft(State(st): State<Arc<AppState>>, Json(req): Json<DraftRequ
     let mut drafts = st.drafts.lock().unwrap();
     let id = match req.id {
         Some(id) => {
-            let d = drafts.items.iter_mut().find(|d| d.id == id).ok_or_else(|| fail(StatusCode::NOT_FOUND, format!("no draft {id}")))?;
+            let d = drafts.items.iter_mut().find(|d| d.id == id).ok_or_else(|| (StatusCode::NOT_FOUND, format!("no draft {id}")))?;
             *d = Draft { id, path: req.path, line, start, side: side.api().to_owned(), severity: req.severity, body: req.body, problem: problem.clone() };
             id
         }
@@ -1566,6 +2036,11 @@ async fn upsert_draft(State(st): State<Arc<AppState>>, Json(req): Json<DraftRequ
         }
     };
     drafts.save();
+    Ok((id, problem))
+}
+
+async fn upsert_draft(State(st): State<Arc<AppState>>, Json(req): Json<DraftRequest>) -> ApiResult {
+    let (id, problem) = save_draft(&st, req).map_err(|(status, msg)| fail(status, msg))?;
     Ok(Json(json!({ "id": id, "problem": problem })))
 }
 
