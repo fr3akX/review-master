@@ -17,7 +17,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 use tokio::net::TcpListener;
 use tokio::sync::Notify;
@@ -1375,7 +1375,7 @@ fn file_sig(f: &crate::diff::FileEntry) -> String {
     format!("{:016x}", xxhash_rust::xxh64::xxh64(text.as_bytes(), 0))
 }
 
-fn files_json(model: &Model) -> Vec<Value> {
+fn files_json(root: &Path, model: &Model) -> Vec<Value> {
     model
         .files
         .iter()
@@ -1387,15 +1387,31 @@ fn files_json(model: &Model) -> Vec<Value> {
                 "additions": f.additions,
                 "deletions": f.deletions,
                 "sig": file_sig(f),
+                "inline_tests": has_inline_tests(root, f),
             })
         })
         .collect()
 }
 
+/// A Rust file whose diff shows lines of a `#[cfg(test)]` module: tests inside the source,
+/// which the tests toggle folds (a test file it excludes).
+fn has_inline_tests(root: &Path, f: &crate::diff::FileEntry) -> bool {
+    if f.status == Status::Deleted || lang(&f.path) != "rs" {
+        return false;
+    }
+    let Ok((full, _)) = verify::resolve(root, &f.path) else { return false };
+    if fs::metadata(&full).map_or(true, |m| m.len() > MAX_SOURCE_BYTES) {
+        return false;
+    }
+    let Ok(text) = fs::read_to_string(full) else { return false };
+    let modules = rust_test_folds_text(&text);
+    f.hunks.iter().flat_map(|h| &h.lines).filter_map(|l| l.new).any(|n| modules.iter().any(|&(start, end)| (start..=end).contains(&n)))
+}
+
 async fn info(State(st): State<Arc<AppState>>) -> Json<Value> {
     let (files, excluded) = {
         let scope = st.scope.lock().unwrap();
-        (files_json(&scope.model), scope.excluded.clone())
+        (files_json(&st.root, &scope.model), scope.excluded.clone())
     };
     let pr = st.pr.as_ref().map(|(r, m)| {
         json!({
@@ -2205,7 +2221,7 @@ async fn set_scope(State(st): State<Arc<AppState>>, Json(req): Json<ScopeRequest
     }
     let scope = build_scope(&change.full, excluded);
     st.save_scope(&scope.excluded);
-    let response = json!({ "files": files_json(&scope.model), "skipped": change.cli_skipped, "excluded": scope.excluded });
+    let response = json!({ "files": files_json(&st.root, &scope.model), "skipped": change.cli_skipped, "excluded": scope.excluded });
     *st.scope.lock().unwrap() = scope;
     Ok(Json(response))
 }

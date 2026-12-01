@@ -46,6 +46,7 @@ const S = {
   scope: { tests: false, dirs: new Set(), extra: new Set() }, // exclusion controls (see "review scope")
   excluded: new Set(), // changed-file paths excluded from the review (server state)
   allPaths: new Set(), // every changed path, in scope or excluded
+  inlineTests: new Set(), // changed Rust files with #[cfg(test)] modules (the tests toggle folds them)
   fileCache: new Map(), // path → FileState, reused across scope changes
   scopeChain: Promise.resolve(), // serializes POST /api/scope
   scopePop: null, // open "N excluded" restore popover
@@ -1498,7 +1499,9 @@ function reconcileScope() {
     prefs = {};
   }
   const allOut = paths => paths.length > 0 && paths.every(p => S.excluded.has(p));
-  S.scope.tests = !!prefs.tests && allOut(testPaths());
+  // With no test files the toggle only folds inline test modules: nothing to check on the server.
+  const tests = testPaths();
+  S.scope.tests = !!prefs.tests && (tests.length === 0 || allOut(tests));
   const dirs = Array.isArray(prefs.dirs) ? prefs.dirs : [];
   S.scope.dirs = new Set(dirs.filter(d => typeof d === 'string' && allOut(pathsUnder(d))));
   S.scope.extra = new Set([...S.excluded].filter(p => !coveredByControls(p)));
@@ -1578,9 +1581,14 @@ function ensureInScope(path) {
 
 function renderScopeControls() {
   const nTests = testPaths().length;
+  const nInline = S.inlineTests.size;
   $('#hide-tests').checked = S.scope.tests;
-  $('#test-count').textContent = `Exclude tests · ${nTests}`;
-  $('#test-toggle').hidden = nTests === 0;
+  $('#test-count').textContent = nTests ? `Exclude tests · ${nTests}` : `Fold tests · ${nInline}`;
+  $('#test-toggle').title = [
+    nTests && 'Exclude test files from the review (drafts on them won\'t be submitted)',
+    nInline && `fold the #[cfg(test)] modules in ${plural(nInline, 'file')}`,
+  ].filter(Boolean).join('; ');
+  $('#test-toggle').hidden = nTests + nInline === 0;
   if (S.scopePop) renderScopePop();
 }
 
@@ -1602,7 +1610,7 @@ function renderScopePop() {
     h('span', { class: 'scope-label', title: label }, label),
     h('button', { class: 'icon-btn', title: 'Restore to the review', 'aria-label': `Restore ${label}`, onclick: restore }, '✕'));
   const rows = [];
-  if (S.scope.tests) rows.push(row(`Tests (${testPaths().length})`, () => setExcludeTests(false)));
+  if (S.scope.tests && testPaths().length) rows.push(row(`Tests (${testPaths().length})`, () => setExcludeTests(false)));
   for (const d of [...S.scope.dirs].sort()) rows.push(row(`${d} (${pathsUnder(d).length})`, () => restoreBranch(d)));
   for (const p of [...S.scope.extra].sort()) rows.push(row(p, () => restoreFile(p)));
   if (!rows.length) return closeScopePop();
@@ -1787,6 +1795,7 @@ function makeFileState(f) {
 // (Re)builds sections and the tree for the files in review scope, both in tree order;
 // file states (loaded diffs, panes) are reused when a file comes back into scope.
 function renderScope(files) {
+  S.inlineTests = new Set(files.filter(f => f.inline_tests).map(f => f.path));
   closeSym();
   if (S.viewer && S.excluded.has(S.viewer.path)) closeViewer();
   if (S.sel && S.excluded.has(S.sel.pane.path)) clearSel();

@@ -52,7 +52,9 @@ head commit — or just at your **local changes**, and it opens a local web UI:
 - **exclude files from the review** right from the tree — a whole branch
   (`docs/`, generated code) or all test files with one toggle; excluded files
   leave the diff, the counts, and what the LLM is told about, and the set
-  persists per PR (restore any of it from the `· N excluded` chip);
+  persists per PR (restore any of it from the `· N excluded` chip). Tests inside
+  Rust sources (`#[cfg(test)]` modules) are folded by the same toggle — **Fold tests**
+  when the change has no test files;
 - **code navigation through language servers** (rust-analyzer, pyright,
   tsserver, gopls, clangd, Metals for Scala): ⌘/Ctrl-click an identifier to jump to
   its definition, Alt-click for hover, definitions and references grouped by file;
