@@ -477,11 +477,14 @@ impl Turn {
         self.set(text, true)
     }
 
-    /// Ends the turn (the other side spoke), so the next piece starts a new one.
-    fn close(&mut self) {
-        if !self.text.is_empty() {
-            self.done = true;
+    /// Ends the turn (the other side spoke), so the next piece starts a new one; the
+    /// turn's final text, when it was still open.
+    fn close(&mut self) -> Option<(u64, String)> {
+        if self.text.is_empty() || self.done {
+            return None;
         }
+        self.done = true;
+        Some((self.n, self.text.clone()))
     }
 
     fn set(&mut self, text: String, done: bool) -> Option<(u64, String, bool)> {
@@ -572,10 +575,13 @@ impl Conversation {
     /// side started, so speaking must not end a turn there.
     fn transcript(&mut self, out: &mut Vec<Incoming>, role: &'static str, text: Option<&str>, done: bool, ends_other: bool) {
         let Some(text) = text else { return };
+        let other_role = if role == "user" { "assistant" } else { "user" };
         let (turn, other) = if role == "user" { (&mut self.user, &mut self.assistant) } else { (&mut self.assistant, &mut self.user) };
         let Some((n, text, done)) = (if done { turn.finished(text) } else { turn.added(text) }) else { return };
         if ends_other {
-            other.close();
+            if let Some((other_turn, other_text)) = other.close() {
+                out.push(Incoming::Transcript { role: other_role, turn: other_turn, text: other_text, done: true });
+            }
         }
         if role == "user" {
             match self.heard.last_mut() {
@@ -664,14 +670,18 @@ mod tests {
     #[test]
     fn api_delegation_takes_what_the_reviewer_said_since_the_last_one() {
         let mut c = Conversation::default();
+        let mut seen = Vec::new();
         for msg in [
             r#"{"type":"session.input_transcript.delta","delta":"Is this"}"#,
             r#"{"type":"session.input_transcript.delta","delta":" safe?"}"#,
             r#"{"type":"session.output_transcript.delta","delta":"Checking."}"#,
             r#"{"type":"session.input_transcript.delta","delta":"With threads"}"#,
         ] {
-            c.read(Dialect::Api, msg);
+            seen.extend(transcripts(c.read(Dialect::Api, msg).0));
         }
+        // No turn ends are reported: the other side speaking finishes a turn.
+        let finished: Vec<(String, u64, String)> = seen.into_iter().filter(|t| t.3).map(|(r, n, t, _)| (r, n, t)).collect();
+        assert_eq!(finished, vec![("user".to_owned(), 1, "Is this safe?".to_owned()), ("assistant".to_owned(), 1, "Checking.".to_owned())]);
         let (out, _) = c.read(Dialect::Api, r#"{"type":"session.delegation.created","delegation":{"id":"d1","target":"client"}}"#);
         assert_eq!(out, vec![Incoming::Delegation { id: "d1".into(), text: "Is this safe? With threads".into() }]);
         let (out, _) = c.read(Dialect::Api, r#"{"type":"session.delegation.created","delegation":{"id":"d2","target":"client"}}"#);

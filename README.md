@@ -362,19 +362,21 @@ full-duplex voice model, holds the conversation (you can interrupt it) and hands
 request about the code to review-master's engine, whichever is in use (Codex, Claude,
 your Claude Code session, …), together with what is on screen: the file, the lines
 showing and the selection, so "this function" is the one you are looking at. The
-engine's answer is read aloud; the full answer goes into a **Voice conversation** in Chat.
-Asked to, the engine also acts in the review:
+engine's answer is read aloud. Asked to, the engine also acts in the review:
 
 - leaves a **draft comment** (with a severity) on lines of the change — a draft, posted
   only when you submit the review;
 - **opens** a file (at a line), goes to the **next** or **previous file**, marks a file
   **viewed**.
 
-The panel at the bottom shows what was said, what the engine is working on and what it
-did; **Mute** silences the microphone, **Hang up** ends the call (so do closing the page
-and ten minutes of silence). Answers take as long as the engine does (Codex: 20–30
-seconds for a question about the code); GPT-Live says it is looking, and you can keep
-talking meanwhile.
+The conversation is written into **Chat** as it happens (the drawer opens on it when the
+call starts): what you say, what GPT-Live says, each request handed to the engine and the
+engine's full answer with what it did. It stays there as a **Voice conversation** you
+can read back or continue by typing. The panel at the bottom keeps the controls and the
+latest line: **Mute** silences the microphone, **Hang up** ends the call (so do closing
+the page and ten minutes of silence). Answers take as long as the engine does (Codex:
+20–30 seconds for a question about the code); GPT-Live says it is looking, and you can
+keep talking meanwhile.
 
 The browser holds the audio (WebRTC, with echo cancellation); review-master starts the
 call and keeps its control connection. How the call signs in, and the voice, are set in

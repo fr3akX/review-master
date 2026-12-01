@@ -79,22 +79,37 @@ export default async page => {
     sig.session && sig.session.model === 'gpt-live-1.1-codex' && sig.session.audio.output.voice === 'juniper' && sig.session.delegation.type === 'client' && /review engine/.test(sig.session.instructions), JSON.stringify(sig.session));
   check('the control socket is the call\'s, with the same sign-in', s1.open && s1.ws.path === '/v1/live/rtc_test1' && s1.ws.authorization === `Bearer ${token}`, JSON.stringify(s1.ws));
 
-  // ── the reviewer speaks; GPT-Live delegates with the request's text
+  // ── the conversation is written into Chat, which opens on it
+  await page.waitFor(() => S.drawer === 'chat' && S.chat.threadId === S.live.thread && document.querySelector('#convo-head').textContent.includes('Voice conversation'), 5000);
+  check('Chat opens on the call\'s conversation', true);
+  const messages = () => q(() => [...document.querySelectorAll('#messages > .msg')].map(m => `${m.className.replace('msg ', '')}: ${m.innerText.replace(/\s+/g, ' ').trim()}`));
+
+  // ── the reviewer speaks: turns show while spoken, and are written in when done
   await send(
     { type: 'input_transcript.added', item: { text: 'Leave a nit' } },
     { type: 'input_transcript.added', item: { text: 'Leave a nit comment here' } },
     { type: 'output_transcript.added', item: { text: 'Sure, one' } },
+  );
+  await page.waitFor(() => document.querySelector('#messages .msg.voice.partial'), 5000);
+  const partial = await messages();
+  check('turns being spoken show in Chat', JSON.stringify(partial) === JSON.stringify(['user partial: Leave a nit comment here', 'voice partial: Sure, one']), JSON.stringify(partial));
+  await send(
     { type: 'turn.done', turn: { role: 'user', transcript: 'Leave a nit comment here.' } },
     { type: 'output_transcript.added', item: { text: 'Sure, one moment.' } },
+    { type: 'turn.done', turn: { role: 'assistant', transcript: 'Sure, one moment.' } },
     delegation('item_t1', 'Leave a nit comment on the selected line'),
   );
-  await page.waitFor(() => S.live && S.live.captions.some(c => c.kind === 'answer'), 10000);
-  const caps = await q(() => S.live.captions.map(c => `${c.who}: ${c.text}`));
-  check('captions: one line per turn, the request, the answer and what was done', JSON.stringify(caps) === JSON.stringify([
-    'You: Leave a nit comment here.',
-    'Voice: Sure, one moment.',
-    'Engine: I left a nit on the hit counter. · Drafted a nit comment on src/store/cache.rs:17',
-  ]), JSON.stringify(caps));
+  // ── GPT-Live delegates with the request's text; the engine answers and acts
+  await page.waitFor(() => [...document.querySelectorAll('#messages .msg.assistant')].length === 1, 10000);
+  const written = await messages();
+  check('Chat: what was said, the request, the answer and what was done', JSON.stringify(written) === JSON.stringify([
+    'user: Leave a nit comment here.',
+    'voice: Sure, one moment.',
+    'note: Asked the engine: Leave a nit comment on the selected line',
+    'assistant md: I left a nit on the hit counter. Drafted a nit comment on src/store/cache.rs:17',
+  ]), JSON.stringify(written));
+  check('the panel shows the latest line', await q(() => document.querySelector('#live-panel .live-line').textContent === 'EngineI left a nit on the hit counter. · Drafted a nit comment on src/store/cache.rs:17'),
+    await q(() => document.querySelector('#live-panel').textContent));
   await page.waitFor(() => S.drafts.some(d => d.path === 'src/store/cache.rs' && d.line === 17 && d.severity === 'nit'), 5000);
   check('the engine\'s comment is a draft on the line', true);
   const seen = liveLog()[0] || {};
@@ -106,16 +121,12 @@ export default async page => {
   // ── a step in the page: the next file, in the same conversation
   const from = await q(() => S.current && S.current.path);
   await send(delegation('item_t2', 'Go to the next file'));
-  await page.waitFor(() => S.live.captions.filter(c => c.kind === 'answer').length === 2, 10000);
+  await page.waitFor(() => [...document.querySelectorAll('#messages .msg.assistant')].length === 2, 10000);
   await page.waitFor(f => S.current && S.current.path !== f, 3000, from);
   check('the page moves to the next file', true);
   check('a follow-up continues the conversation', liveLog().length === 2 && !liveLog()[1].first, JSON.stringify(liveLog()));
+  check('Chat lists the voice conversation', await q(() => [...document.querySelectorAll('.thread-anchor')].some(e => e.textContent === 'Voice conversation')));
   await page.shot('live');
-
-  // ── the conversation is in Chat
-  await q(() => document.querySelector('#btn-chat').click());
-  await page.waitFor(() => [...document.querySelectorAll('.thread-anchor')].some(e => e.textContent === 'Voice conversation'));
-  check('Chat lists the voice conversation', true);
 
   // ── hang up
   await q(() => [...document.querySelectorAll('#live-panel .btn')].find(b => b.textContent === 'Hang up').click());

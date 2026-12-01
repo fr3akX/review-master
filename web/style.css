@@ -272,10 +272,9 @@ button.chip.engine:hover { border-color: var(--fg-faint); color: var(--fg); }
 .live-dot { width: 10px; height: 10px; border-radius: 50%; background: var(--red); }
 .live-dot.connecting { background: var(--fg-faint); }
 .live-dot.working { background: var(--amber); }
-.live-captions { display: flex; flex-direction: column; gap: 3px; max-height: 180px; overflow-y: auto; }
 .live-line { display: flex; gap: 8px; line-height: 1.4; }
 .live-who { flex: none; width: 52px; color: var(--fg-faint); font-size: 12px; }
-.live-text { min-width: 0; overflow-wrap: anywhere; text-align: left; }
+.live-text { display: -webkit-box; min-width: 0; overflow: hidden; overflow-wrap: anywhere; text-align: left; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
 .live-request .live-text, .live-answer .live-text { color: var(--fg-dim); }
 .live-error .live-text { color: var(--red); }
 /* dictation in progress: bottom centre, above the page */
@@ -1218,6 +1217,8 @@ select { height: 26px; padding: 0 6px; font-size: 12px; }
 .msg.error { border: 1px solid var(--red); background: var(--del-bg); color: var(--red); }
 .msg.note { align-self: center; padding: 2px 10px; color: var(--fg-dim); font-size: 12px; }
 .msg.outdated { margin-bottom: 8px; border: 1px solid var(--amber); background: var(--warn-bg); }
+.msg.voice { align-self: flex-start; max-width: 88%; border: 1px dashed var(--border); color: var(--fg-dim); }
+.msg.partial { opacity: 0.6; }
 .working { display: flex; align-items: center; gap: 8px; color: var(--fg-dim); font-size: 12px; }
 
 .chat-compose { flex: none; padding: 10px 12px; border-top: 1px solid var(--border); }

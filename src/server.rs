@@ -788,17 +788,38 @@ async fn start_live(State(st): State<Arc<AppState>>, Json(req): Json<LiveStart>)
     };
     let (call, answer, events) = crate::live::start(auth, &req.sdp, crate::live::INSTRUCTIONS, voice).await.map_err(|e| fail(StatusCode::BAD_GATEWAY, e))?;
     let call = Arc::new(call);
+    // The call's conversation in Chat, from the start: what is said, the engine's work.
+    let thread = {
+        let mut threads = st.threads.lock().unwrap();
+        threads.next += 1;
+        let id = threads.next;
+        let t = Thread { id, anchor: None, session: String::new(), engine: None, messages: Vec::new(), voice: true, busy: false, job: None };
+        threads.by_id.insert(id, t);
+        threads.save();
+        id
+    };
     let n = {
         let mut live = st.live.lock().unwrap();
         if let Some(old) = live.call.take() {
             old.call.hang_up();
         }
         live.next += 1;
-        live.call = Some(LiveCall { n: live.next, call: call.clone(), thread: None });
+        live.call = Some(LiveCall { n: live.next, call: call.clone(), thread: Some(thread) });
         live.next
     };
     tokio::spawn(run_live(st.clone(), n, call, events));
-    Ok(Json(json!({ "sdp": answer, "sign_in": sign_in, "voice": voice })))
+    Ok(Json(json!({ "sdp": answer, "sign_in": sign_in, "voice": voice, "thread": thread })))
+}
+
+/// Write a finished turn into the call's conversation (`user`: the reviewer, `voice`:
+/// GPT-Live).
+fn live_note(st: &AppState, n: u64, role: &str, text: &str) {
+    let Some(id) = st.live.lock().unwrap().call.as_ref().filter(|c| c.n == n).and_then(|c| c.thread) else { return };
+    let mut threads = st.threads.lock().unwrap();
+    if let Some(t) = threads.by_id.get_mut(&id) {
+        t.messages.push((role.to_owned(), text.to_owned()));
+        threads.save();
+    }
 }
 
 /// Hang up; the page hears `live-end` when the call is over.
@@ -842,6 +863,9 @@ async fn run_live(st: Arc<AppState>, n: u64, call: Arc<crate::live::Call>, mut e
         match ev {
             Incoming::Transcript { role, turn, text, done } => {
                 idle.as_mut().reset(tokio::time::Instant::now() + LIVE_IDLE);
+                if done {
+                    live_note(&st, n, if role == "user" { "user" } else { "voice" }, &text);
+                }
                 page(json!({ "type": "live-transcript", "role": role, "turn": turn, "text": text, "done": done }));
             }
             Incoming::Delegation { id, text } => {
@@ -1110,7 +1134,7 @@ async fn live_turn(st: &Arc<AppState>, n: u64, request: &str) -> Result<LiveDone
         if let Some(t) = threads.by_id.get_mut(&thread_id) {
             t.busy = true;
             t.job = Some(job.id);
-            t.messages.push(("user".to_owned(), request.to_owned()));
+            t.messages.push(("request".to_owned(), request.to_owned()));
         }
         threads.save();
     }
@@ -1749,7 +1773,12 @@ fn handover_prompt(st: &AppState, anchor: Option<&Anchor>, history: &[(String, S
     let mut p = chat_prompt(st, anchor, None, question);
     let mut earlier = String::from("\nEarlier in this conversation (answered by another engine; check its claims yourself):\n<conversation>\n");
     for (role, text) in history {
-        let who = if role == "assistant" { "Assistant" } else { "Reviewer" };
+        let who = match role.as_str() {
+            "assistant" => "Assistant",
+            "voice" => "Voice assistant (spoken)",
+            "request" => "Request handed to the assistant",
+            _ => "Reviewer",
+        };
         earlier.push_str(&format!("{who}: {}\n\n", text.trim()));
     }
     earlier.push_str("</conversation>\n");
@@ -1775,7 +1804,8 @@ async fn chat(State(st): State<Arc<AppState>>, Json(req): Json<ChatRequest>) -> 
                     return Err(fail(StatusCode::CONFLICT, "this thread is already answering"));
                 }
                 t.busy = true;
-                let moved = t.engine.is_some_and(|k| k != kind);
+                // A voice conversation has no engine session until its first request.
+                let moved = t.engine.is_some_and(|k| k != kind) || t.session.is_empty();
                 (t.anchor.clone(), t.messages.clone(), t.session.clone(), moved)
             };
             // Another engine cannot continue this session: it starts its own with the

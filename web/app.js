@@ -793,8 +793,6 @@ async function saveVoice(test) {
 // moving between them and marking them viewed happen here. What is on screen goes to the
 // server, so "this function" means what the reviewer is looking at.
 
-const LIVE_LINES = 10;
-
 function renderLiveButton() {
   const b = $('#btn-live');
   b.classList.toggle('on', !!S.live);
@@ -819,7 +817,7 @@ const iceGathered = (pc, ms) => new Promise(resolve => {
 });
 
 async function startLive() {
-  const L = S.live = { phase: 'connecting', captions: [], requests: new Map(), muted: false, voice: null, lastView: null, viewTimer: null };
+  const L = S.live = { phase: 'connecting', thread: null, last: null, partial: {}, requests: new Map(), muted: false, voice: null, lastView: null, viewTimer: null };
   renderLive();
   try {
     L.stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
@@ -841,7 +839,9 @@ async function startLive() {
       return closePeer(L);
     }
     await L.pc.setRemoteDescription({ type: 'answer', sdp: r.sdp });
-    Object.assign(L, { phase: 'listening', voice: r.voice });
+    Object.assign(L, { phase: 'listening', voice: r.voice, thread: r.thread });
+    refreshThreads().catch(() => {});
+    openThread(r.thread); // the conversation is written into Chat as it happens
     for (const [type, fn, capture] of LIVE_LISTENERS) document.addEventListener(type, fn, capture);
     sendLiveView();
     renderLive();
@@ -881,12 +881,12 @@ function toggleLiveMute() {
   renderLive();
 }
 
-// A caption line, new or updated in place (a turn grows as it is transcribed).
-function liveLine(L, key, kind, who, text, thread = null) {
-  const line = L.captions.find(c => c.key === key);
-  if (line) Object.assign(line, { kind, who, text, thread });
-  else L.captions.push({ key, kind, who, text, thread });
-  if (L.captions.length > LIVE_LINES) L.captions.splice(0, L.captions.length - LIVE_LINES);
+// Chat shows the call's conversation.
+const liveShown = L => S.drawer === 'chat' && L.thread != null && S.chat.threadId === L.thread;
+
+// The conversation as the server has written it (finished turns, requests, answers).
+function reloadLiveThread(L) {
+  if (liveShown(L)) reloadThread(L.thread).catch(() => {});
 }
 
 function liveEvent(ev) {
@@ -894,22 +894,30 @@ function liveEvent(ev) {
   if (ev.type === 'live-end') return L && L.phase !== 'connecting' && endLive(ev.error || null);
   if (!L) return;
   if (ev.type === 'live-transcript') {
-    liveLine(L, `${ev.role}:${ev.turn}`, ev.role, ev.role === 'user' ? 'You' : 'Voice', ev.text);
+    L.last = { kind: ev.role, who: ev.role === 'user' ? 'You' : 'Voice', text: ev.text };
+    if (ev.done) {
+      delete L.partial[ev.role];
+      reloadLiveThread(L);
+    } else {
+      L.partial[ev.role] = ev.text;
+      if (liveShown(L)) renderConvo();
+    }
   } else if (ev.type === 'live-request') {
     L.requests.set(ev.id, { text: ev.text, done: false });
-    liveLine(L, `req:${ev.id}`, 'request', 'Engine', `working on: ${ev.text}`);
+    L.last = { kind: 'request', who: 'Engine', text: `working on: ${ev.text}` };
+    setTimeout(() => reloadLiveThread(L), 1500); // written once the engine takes it up
   } else if (ev.type === 'live-answer') {
     const r = L.requests.get(ev.id);
     if (r) r.done = true;
     if (ev.error) {
-      liveLine(L, `req:${ev.id}`, 'error', 'Engine', ev.error);
+      L.last = { kind: 'error', who: 'Engine', text: ev.error };
     } else {
       const notes = (ev.actions || []).map(a => a.note || a.error).filter(Boolean);
-      liveLine(L, `req:${ev.id}`, 'answer', 'Engine', [ev.spoken, ...notes].join(' · '), ev.thread);
+      L.last = { kind: 'answer', who: 'Engine', text: [ev.spoken, ...notes].join(' · ') };
       runLiveActions(ev.actions || []);
-      refreshThreads().catch(() => {});
-      if (S.drawer === 'chat' && S.chat.threadId === ev.thread) reloadThread(ev.thread).catch(() => {});
     }
+    refreshThreads().catch(() => {});
+    reloadLiveThread(L);
   } else if (ev.type === 'live-notice') {
     toast(ev.text, 'warn', 8000);
   }
@@ -945,12 +953,9 @@ function renderLive() {
   if (!L) return box.replaceChildren();
   const working = [...L.requests.values()].some(r => !r.done);
   const phase = L.phase === 'connecting' ? 'Connecting…' : L.muted ? 'Muted' : working ? 'The engine is working…' : 'Listening';
-  const lines = L.captions.map(c => h('div', { class: `live-line live-${c.kind}` },
-    h('span', { class: 'live-who' }, c.who),
-    c.thread != null
-      ? h('button', { class: 'link-btn live-text', title: 'Open the conversation in Chat', onclick: () => openThread(c.thread) }, c.text)
-      : h('span', { class: 'live-text' }, c.text)));
-  const captions = h('div', { class: 'live-captions' }, ...(lines.length ? lines : [h('div', { class: 'dim' }, L.phase === 'connecting' ? 'Starting the call…' : 'Say something: ask about the change, or ask for a comment.')]));
+  const line = L.last
+    ? h('div', { class: `live-line live-${L.last.kind}` }, h('span', { class: 'live-who' }, L.last.who), h('span', { class: 'live-text' }, L.last.text))
+    : h('div', { class: 'live-line dim' }, L.phase === 'connecting' ? 'Starting the call…' : 'Say something: ask about the change, or ask for a comment.');
   box.replaceChildren(
     h('div', { class: 'live-head' },
       h('span', { class: `live-dot${L.phase === 'connecting' ? ' connecting' : working ? ' working' : ''}` }),
@@ -958,10 +963,10 @@ function renderLive() {
       h('span', { class: 'dim' }, phase),
       L.voice && h('span', { class: 'dim' }, `· ${L.voice}`),
       h('span', { class: 'spacer' }),
+      h('button', { class: 'btn small', type: 'button', disabled: L.thread == null, title: 'The conversation, written into Chat', onclick: () => openThread(L.thread) }, 'Chat'),
       h('button', { class: 'btn small', type: 'button', disabled: L.phase === 'connecting', onclick: toggleLiveMute }, L.muted ? 'Unmute' : 'Mute'),
       h('button', { class: 'btn small danger', type: 'button', onclick: stopLive }, 'Hang up')),
-    captions);
-  captions.scrollTop = captions.scrollHeight;
+    line);
 }
 
 // What is on screen, for the engine: the file in view (diff or viewer), the lines
@@ -3959,9 +3964,13 @@ async function reloadThread(id) {
   }
 }
 
+// Chat messages; a live call also writes what GPT-Live said (`voice`) and the requests it
+// handed to the engine (`request`).
 const msgEl = m => (m.role === 'assistant'
   ? h('div', { class: 'msg assistant md', html: md(m.text) })
-  : h('div', { class: 'msg user' }, m.text));
+  : m.role === 'voice' ? h('div', { class: 'msg voice' }, m.text)
+    : m.role === 'request' ? h('div', { class: 'msg note' }, `Asked the engine: ${m.text}`)
+      : h('div', { class: 'msg user' }, m.text));
 
 function renderConvo() {
   if (S.drawer !== 'chat') return;
@@ -3993,6 +4002,12 @@ function renderConvo() {
   if (job && !running && job.answer && (!last || last.role !== 'assistant')) msgs.push({ role: 'assistant', text: job.answer });
 
   const nodes = msgs.map(msgEl);
+  // A live call's turns still being spoken, until they are written in.
+  const L = S.live;
+  if (L && c.threadId != null && c.threadId === L.thread) {
+    if (L.partial.user) nodes.push(h('div', { class: 'msg user partial' }, L.partial.user));
+    if (L.partial.assistant) nodes.push(h('div', { class: 'msg voice partial' }, L.partial.assistant));
+  }
   if (job && (running || job.act.lines.length)) {
     const at = !running && nodes.length && msgs[msgs.length - 1].role === 'assistant' ? nodes.length - 1 : nodes.length;
     nodes.splice(at, 0, updateActivity(job.act));
