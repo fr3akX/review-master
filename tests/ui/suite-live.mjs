@@ -133,5 +133,15 @@ export default async page => {
   await page.waitFor(() => !S.live && document.querySelector('#live-panel').hidden && document.querySelector('#btn-live').textContent === 'Live');
   await page.waitFor(async () => !(await (await fetch('/api/voice')).json()).live.active, 5000);
   check('hanging up closes the session', (await state()).received.some(e => e.type === 'session.close'));
+
+  // ── chat: asked to, the engine drafts review comments
+  const draftsBefore = await q(() => S.drafts.length);
+  await q(() => document.querySelector('#chat-new').click());
+  await q(() => { const ta = document.querySelector('#chat-input'); ta.value = 'Please draft a comment about the hit counter'; ta.dispatchEvent(new Event('input')); document.querySelector('#chat-send').click(); });
+  await page.waitFor(n => S.drafts.length === n + 1, 10000, draftsBefore);
+  const d = await q(() => S.drafts[S.drafts.length - 1]);
+  check('a chat answer drafts the comment it was asked for', d.path === 'src/store/cache.rs' && d.line === 17 && d.severity === 'nit' && d.side === 'RIGHT' && d.body.includes('&mut self'), JSON.stringify(d));
+  await page.waitFor(() => [...document.querySelectorAll('#messages .msg.assistant')].pop()?.textContent.includes('Drafted a nit comment on src/store/cache.rs:17'), 5000);
+  check('the answer says what was drafted', true);
   if (fails) throw new Error(fails + ' check(s) failed');
 };

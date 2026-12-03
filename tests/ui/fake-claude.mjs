@@ -64,6 +64,8 @@ async function answer(kind, id, content) {
       const file = join(demo, 'src/math.js');
       writeFileSync(file, readFileSync(file, 'utf8') + '\nexport const fixed = true;\n');
       await tool('reply', { request_id: id, answer: 'Changed `src/math.js:13`: added `fixed`.' });
+    } else if (/draft/i.test(question)) {
+      await tool('reply', { request_id: id, answer: 'Drafted a major comment on the clamp.', comments: [{ path: 'src/math.js', line: 13, start: null, side: 'RIGHT', severity: 'major', body: 'The clamp ignores negative values.' }] });
     } else if (/permission/i.test(question)) {
       const answered = new Promise(ok => { verdict = ok; });
       send({ method: 'notifications/claude/channel/permission_request', params: { request_id: 'fkexy', tool_name: 'Edit', description: 'Edit src/math.js', input_preview: '{"file_path": "src/math.js"}' } });

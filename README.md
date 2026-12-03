@@ -11,6 +11,9 @@ head commit — or just at your **local changes**, and it opens a local web UI:
 - **started from Claude Code, the session itself is the LLM**: ask in the review chat
   for a change and watch the edit appear in the diff — no API key, no second agent
   (see [Claude Code](#claude-code-the-session-that-opened-the-review));
+- **the chat drafts review comments** when you ask ("draft a major comment on this
+  lock"): each lands as a draft on its lines, with a severity, for you to edit or drop
+  before submitting — with every engine, the Claude Code session included;
 - a generated **PR summary** (why the change, things to note, change outline
   with clickable citations) appears at the top while you browse — cached per
   head commit, regenerate on demand;

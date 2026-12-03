@@ -1043,6 +1043,32 @@ fn live_prompt(st: &AppState, request: &str, first: bool) -> String {
     p
 }
 
+/// Save a draft comment an engine wrote (voice action or chat answer): what was done as
+/// `note`, or `error`.
+fn engine_draft(st: &AppState, path: Option<&str>, line: Option<u64>, start: Option<u64>, side: Option<&str>, severity: Option<&str>, body: Option<&str>) -> Value {
+    let path = path.map(str::trim).filter(|p| !p.is_empty());
+    let (Some(path), Some(line), Some(body)) = (path, line, body.filter(|b| !b.trim().is_empty())) else {
+        return json!({ "type": "comment", "error": "a comment needs a path, a line and a text" });
+    };
+    let severity = severity.filter(|s| ["blocker", "major", "minor", "nit"].contains(s)).unwrap_or("minor");
+    let side = if side == Some("LEFT") { "LEFT" } else { "RIGHT" };
+    let req = DraftRequest { id: None, path: path.to_owned(), line, start, side: side.to_owned(), severity: severity.to_owned(), body: body.to_owned() };
+    match save_draft(st, req) {
+        Ok((id, problem)) => {
+            let at = match start.filter(|&s| s != line) {
+                Some(s) => format!("{path}:{}-{}", s.min(line), s.max(line)),
+                None => format!("{path}:{line}"),
+            };
+            let note = match &problem {
+                Some(p) => format!("Drafted a {severity} comment on {at} (it won't anchor: {p})"),
+                None => format!("Drafted a {severity} comment on {at}"),
+            };
+            json!({ "type": "comment", "path": path, "line": line, "draft": id, "problem": problem, "note": note })
+        }
+        Err((_, e)) => json!({ "type": "comment", "error": e }),
+    }
+}
+
 /// Carry out the engine's page actions that happen here (draft comments); the page does
 /// the rest. Each comes back with a `note` saying what was done.
 fn apply_voice_actions(st: &AppState, actions: &[VoiceAction]) -> Vec<Value> {
@@ -1050,28 +1076,7 @@ fn apply_voice_actions(st: &AppState, actions: &[VoiceAction]) -> Vec<Value> {
     for a in actions {
         let path = a.path.as_deref().map(str::trim).filter(|p| !p.is_empty());
         match a.kind.as_str() {
-            "comment" => {
-                let (Some(path), Some(line), Some(body)) = (path, a.line, a.body.as_deref().filter(|b| !b.trim().is_empty())) else {
-                    out.push(json!({ "type": "comment", "error": "a comment needs a path, a line and a text" }));
-                    continue;
-                };
-                let severity = a.severity.as_deref().filter(|s| ["blocker", "major", "minor", "nit"].contains(s)).unwrap_or("minor");
-                let side = if a.side.as_deref() == Some("LEFT") { "LEFT" } else { "RIGHT" };
-                let req = DraftRequest { id: None, path: path.to_owned(), line, start: a.start, side: side.to_owned(), severity: severity.to_owned(), body: body.to_owned() };
-                match save_draft(st, req) {
-                    Ok((id, problem)) => {
-                        let at = match a.start.filter(|&s| s != line) {
-                            Some(s) => format!("{path}:{}-{}", s.min(line), s.max(line)),
-                            None => format!("{path}:{line}"),
-                        };
-                        out.push(json!({
-                            "type": "comment", "path": path, "line": line, "draft": id, "problem": problem,
-                            "note": format!("Drafted a {severity} comment on {at}"),
-                        }));
-                    }
-                    Err((_, e)) => out.push(json!({ "type": "comment", "error": e })),
-                }
-            }
+            "comment" => out.push(engine_draft(st, path, a.line, a.start, a.side.as_deref(), a.severity.as_deref(), a.body.as_deref())),
             "open" => match path {
                 Some(path) => out.push(json!({ "type": "open", "path": path, "line": a.line, "note": format!("Opened {path}") })),
                 None => out.push(json!({ "type": "open", "error": "open needs a path" })),
@@ -1673,14 +1678,48 @@ fn chat_schema() -> Value {
     json!({
         "type": "object",
         "additionalProperties": false,
-        "required": ["answer"],
-        "properties": { "answer": { "type": "string", "minLength": 1, "description": "the reply, concise Markdown" } }
+        "required": ["answer", "comments"],
+        "properties": {
+            "answer": { "type": "string", "minLength": 1, "description": "the reply, concise Markdown" },
+            "comments": {
+                "type": "array",
+                "description": "draft review comments the reviewer asked for (they become drafts to edit and submit); empty otherwise",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["path", "line", "start", "side", "severity", "body"],
+                    "properties": {
+                        "path": { "type": "string" },
+                        "line": { "type": "integer", "description": "the last commented line" },
+                        "start": { "type": ["integer", "null"], "description": "the first line of a multi-line range, else null" },
+                        "side": { "type": "string", "enum": ["RIGHT", "LEFT"], "description": "RIGHT for new or unchanged lines, LEFT for deleted ones" },
+                        "severity": { "type": "string", "enum": ["blocker", "major", "minor", "nit"] },
+                        "body": { "type": "string", "minLength": 1, "description": "the comment, worded as review feedback, Markdown" }
+                    }
+                }
+            }
+        }
     })
 }
 
 #[derive(Deserialize)]
 struct ChatAnswer {
     answer: String,
+    #[serde(default)]
+    comments: Vec<ChatComment>,
+}
+
+#[derive(Deserialize)]
+struct ChatComment {
+    path: String,
+    line: u64,
+    #[serde(default)]
+    start: Option<u64>,
+    #[serde(default)]
+    side: Option<String>,
+    #[serde(default)]
+    severity: Option<String>,
+    body: String,
 }
 
 /// The rendered diff hunk(s) containing the anchor.
@@ -1773,7 +1812,12 @@ fn chat_prompt(st: &AppState, anchor: Option<&Anchor>, snippet: Option<&str>, qu
     p.push_str(
         "\nAnswer the reviewer's question about this change. Investigate with the repository tools when the \
 shown context is not enough; cite `path:line` for claims about code. Be concrete and concise; Markdown, \
-code spans for identifiers, fenced blocks only for real code.\n",
+code spans for identifiers, fenced blocks only for real code.\n\
+When the reviewer asks you to draft review comments (or to turn something into a comment), put each in \
+`comments`: `path`, `line` (the last line; `start` the first line of a range, else null), `side` RIGHT for new \
+or unchanged lines or LEFT for deleted ones, `severity` (blocker, major, minor or nit) and `body`, worded as \
+review feedback. Comment on lines of the change; they become drafts the reviewer edits and submits. Say in \
+`answer` what you drafted. Otherwise leave `comments` empty.\n",
     );
     p.push_str(&format!("\nQuestion: {question}\n"));
     p
@@ -1904,11 +1948,22 @@ async fn chat(State(st): State<Arc<AppState>>, Json(req): Json<ChatRequest>) -> 
         let mut threads = st2.threads.lock().unwrap();
         let thread = threads.by_id.get_mut(&thread_id);
         let result = out.map(|out| {
-            let answer = out.answer.answer;
+            let ChatAnswer { mut answer, comments } = out.answer;
+            let drafts: Vec<Value> = comments
+                .iter()
+                .map(|c| engine_draft(&st2, Some(&c.path), Some(c.line), c.start, c.side.as_deref(), c.severity.as_deref(), Some(&c.body)))
+                .collect();
+            let notes: Vec<&str> = drafts.iter().filter_map(|d| d["note"].as_str().or(d["error"].as_str())).collect();
+            if !notes.is_empty() {
+                answer.push_str("\n\n");
+                for note in notes {
+                    answer.push_str(&format!("- {note}\n"));
+                }
+            }
             if let Some(t) = thread {
                 t.messages.push(("assistant".to_owned(), answer.clone()));
             }
-            json!({ "answer": answer })
+            json!({ "answer": answer, "drafts": drafts })
         });
         if let Some(t) = threads.by_id.get_mut(&thread_id) {
             t.busy = false;

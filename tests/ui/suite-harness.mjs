@@ -28,6 +28,9 @@ export default async page => {
   const answer = await ask('What does the cache count?');
   check('chat answered by the session', answer.includes('Session answer'), answer);
   check('a reply in the wrong shape was refused, then the right one taken', harness().includes('tool-error reply: the answer does not match the schema'), harness());
+  const drafted = await ask('Please draft a comment on the clamp');
+  await page.waitFor(() => S.drafts.some(d => d.path === 'src/math.js' && d.line === 13 && d.severity === 'major'), 5000);
+  check('the session drafts the review comment it was asked for', drafted.includes('Drafted a major comment on src/math.js:13'), drafted);
 
   // A fix: the session edits the worktree; the page shows it without reloading.
   await q(() => { window.__samePage = true; });

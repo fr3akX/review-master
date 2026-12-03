@@ -30,8 +30,9 @@ const INSTRUCTIONS: &str = "\
 review-master is the user's code-review UI in the browser. Open a review with `open_review` \
 (by default the local changes of the current repository; or a pull/merge request). Then serve it: \
 call `wait_for_requests`, which returns the reviewer's next questions and requests; answer each with \
-the `reply` tool, passing its request_id: `answer` (Markdown) for kind=chat, `result` (a JSON object \
-matching the schema the request gives) for other kinds. Then call `wait_for_requests` again, until it \
+the `reply` tool, passing its request_id: `answer` (Markdown) for kind=chat, plus `comments` when the \
+reviewer asks you to draft review comments; `result` (a JSON object matching the schema the request gives) \
+for other kinds. Then call `wait_for_requests` again, until it \
 says the review closed or the user interrupts. Requests may also arrive as <channel \
 source=\"review-master\" request_id=\"…\"> messages; answer each request_id once. If the reviewer \
 asks you to change code, make the change in the repository (review-master shows edits live), then \
@@ -133,7 +134,9 @@ impl Link {
     pub async fn turn(&self, kind: &str, thread: &str, prompt: &str, schema: &Value, cancel: &Notify, mut progress: impl FnMut(String)) -> Result<Value, String> {
         let id = format!("r{}", self.next.fetch_add(1, Ordering::Relaxed));
         let how = if kind == "chat" {
-            "Answer with the `reply` tool: this request_id and `answer` (Markdown).".to_owned()
+            "Answer with the `reply` tool: this request_id and `answer` (Markdown); draft review comments the reviewer \
+asked for go in `comments` (each: path, line, start or null, side RIGHT/LEFT, severity, body)."
+                .to_owned()
         } else {
             format!("Answer with the `reply` tool: this request_id and `result`, a JSON object matching this schema:\n{schema}")
         };
@@ -182,8 +185,14 @@ impl Link {
         let p = pending.get_mut(id).ok_or_else(|| format!("no open request `{id}` (answered, withdrawn, or never sent)"))?;
         let value = if p.kind == "chat" {
             match (&args["answer"], &args["result"]) {
-                (Value::String(text), _) if !text.trim().is_empty() => json!({ "answer": text }),
-                (_, Value::Object(o)) => Value::Object(o.clone()),
+                (Value::String(text), _) if !text.trim().is_empty() => {
+                    json!({ "answer": text, "comments": args.get("comments").filter(|c| !c.is_null()).cloned().unwrap_or_else(|| json!([])) })
+                }
+                (_, Value::Object(o)) => {
+                    let mut o = o.clone();
+                    o.entry("comments").or_insert_with(|| json!([]));
+                    Value::Object(o)
+                }
                 _ => return Err("kind=chat needs `answer`: the reply in Markdown".into()),
             }
         } else {
@@ -312,6 +321,22 @@ fn tools() -> Value {
                 "properties": {
                     "request_id": { "type": "string" },
                     "answer": { "type": "string", "description": "kind=chat: the reply, Markdown; cite path:line" },
+                    "comments": {
+                        "type": "array",
+                        "description": "kind=chat: draft review comments the reviewer asked for; they become drafts in review-master",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "path": { "type": "string" },
+                                "line": { "type": "integer", "description": "the last commented line" },
+                                "start": { "type": ["integer", "null"], "description": "first line of a range, else null" },
+                                "side": { "type": "string", "enum": ["RIGHT", "LEFT"], "description": "RIGHT: new or unchanged lines; LEFT: deleted ones" },
+                                "severity": { "type": "string", "enum": ["blocker", "major", "minor", "nit"] },
+                                "body": { "type": "string" }
+                            },
+                            "required": ["path", "line", "start", "side", "severity", "body"]
+                        }
+                    },
                     "result": { "type": "object", "description": "Other kinds: the JSON object the request's schema asks for" }
                 },
                 "required": ["request_id"]

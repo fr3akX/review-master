@@ -4082,6 +4082,12 @@ async function sendChat() {
       if (viewing()) updateActivity(job.act);
     });
     job.answer = result.answer || null;
+    // Draft comments the engine wrote: on the code, counted in the Review drawer.
+    const drafted = (result.drafts || []).filter(d => d.draft != null).length;
+    if (drafted) {
+      await refreshDrafts().catch(() => {});
+      toast(`${plural(drafted, 'draft comment')} added: edit or submit them from the Review drawer`, 'ok', 5000);
+    }
   } catch (e) {
     if (e.message === 'cancelled') job.stopped = true;
     else {
