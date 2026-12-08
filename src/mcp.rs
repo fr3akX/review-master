@@ -32,8 +32,8 @@ review-master is the user's code-review UI in the browser. Open a review with `o
 call `wait_for_requests`, which returns the reviewer's next questions and requests; answer each with \
 the `reply` tool, passing its request_id: `answer` (Markdown) for kind=chat, plus `comments` when the \
 reviewer asks you to draft review comments; `result` (a JSON object matching the schema the request gives) \
-for other kinds. Then call `wait_for_requests` again, until it \
-says the review closed or the user interrupts. Requests may also arrive as <channel \
+for other kinds. Then call `wait_for_requests` again, until it says the review closed (with what the \
+reviewer submitted, or that nothing was) or the user interrupts. Requests may also arrive as <channel \
 source=\"review-master\" request_id=\"…\"> messages; answer each request_id once. If the reviewer \
 asks you to change code, make the change in the repository (review-master shows edits live), then \
 reply with what you changed. For long work, `progress` shows a line in the review UI.";
@@ -70,6 +70,8 @@ pub struct Link {
     /// Which review is open: its number, 0 when none.
     review: AtomicU64,
     reviews: AtomicU64,
+    /// How the last review ended (what was submitted), once it closed.
+    last_close: Mutex<Option<String>>,
 }
 
 impl std::fmt::Debug for Link {
@@ -94,20 +96,25 @@ impl Link {
             arrived: Notify::new(),
             review: AtomicU64::new(0),
             reviews: AtomicU64::new(0),
+            last_close: Mutex::new(None),
         }
     }
 
     /// A review opened: its number, for [`Link::closed`].
     fn opened(&self) -> u64 {
         let n = self.reviews.fetch_add(1, Ordering::Relaxed) + 1;
+        *self.last_close.lock().unwrap() = None;
         self.review.store(n, Ordering::Relaxed);
         self.arrived.notify_waiters();
         n
     }
 
-    /// Review `n` stopped serving (a newer one may have replaced it already).
-    fn closed(&self, n: u64) {
+    /// Review `n` stopped serving, as `outcome` says (a newer one may have replaced it
+    /// already: then nothing changes).
+    fn closed(&self, n: u64, outcome: String) {
+        let mut last = self.last_close.lock().unwrap();
         if self.review.compare_exchange(n, 0, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+            *last = Some(outcome);
             self.arrived.notify_waiters();
         }
     }
@@ -237,7 +244,10 @@ asked for go in `comments` (each: path, line, start or null, side RIGHT/LEFT, se
                 return Ok(requests);
             }
             if self.review.load(Ordering::Relaxed) == 0 {
-                return Ok("No review is open (closed, or not opened yet): stop waiting.".into());
+                return Ok(match self.last_close.lock().unwrap().clone() {
+                    Some(outcome) => format!("{outcome} Stop waiting: the review is over."),
+                    None => "No review is open: none was opened yet (call `open_review`). Stop waiting.".into(),
+                });
             }
             if tokio::time::timeout_at(deadline, woken).await.is_err() {
                 return Ok("Nothing yet. Call `wait_for_requests` again to keep serving the review.".into());
@@ -308,8 +318,14 @@ fn tools() -> Value {
                 "type": "object",
                 "properties": {
                     "target": { "type": "string", "description": "A pull/merge request (URL, owner/repo#N, project!N, or N) or a checkout path; omit for the current repository" },
+                    "repo": { "type": "string", "description": "The repository checkout a pull/merge request target resolves against, and whose local changes are reviewed without a target (default: this session's working directory)" },
                     "local": { "type": "boolean", "description": "Review the local changes even when the branch has an open request" },
-                    "base": { "type": "string", "description": "Base of a local review: a branch, tag or commit; HEAD = only uncommitted changes" }
+                    "base": { "type": "string", "description": "Base of a local review: a branch, tag or commit; HEAD = only uncommitted changes" },
+                    "findings": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "LLM reviews to show on the code: paths (absolute, or relative to `repo`) of Markdown files whose findings cite path:line, e.g. `### [major] title (src/a.rs:12)`"
+                    }
                 }
             }
         },
@@ -458,8 +474,8 @@ pub async fn serve(args: crate::Args) -> Result<(), String> {
                 "wait_for_requests" => link.wait_for_requests(input).await,
                 "close_review" => Ok(match open.lock().unwrap().take() {
                     Some(state) => {
-                        state.stop();
-                        "review-master stopped.".to_owned()
+                        state.stop("Claude Code (close_review)");
+                        format!("review-master stopped. {}", state.outcome())
                     }
                     None => "No review is open.".to_owned(),
                 }),
@@ -469,13 +485,16 @@ pub async fn serve(args: crate::Args) -> Result<(), String> {
         });
     }
     if let Some(state) = open.lock().unwrap().take() {
-        state.stop();
+        state.stop("Claude Code (the session ended)");
     }
     Ok(())
 }
 
 async fn open_review(args: &crate::Args, input: &Value, link: &Arc<Link>, open: &Open) -> Result<String, String> {
     let mut args = args.clone();
+    if let Some(repo) = input["repo"].as_str().map(str::trim).filter(|r| !r.is_empty()) {
+        args.repo = std::path::PathBuf::from(repo);
+    }
     if let Some(target) = input["target"].as_str().map(str::trim).filter(|t| !t.is_empty()) {
         args.target = Some(target.to_owned());
     }
@@ -483,15 +502,21 @@ async fn open_review(args: &crate::Args, input: &Value, link: &Arc<Link>, open: 
     if let Some(base) = input["base"].as_str().map(str::trim).filter(|b| !b.is_empty()) {
         args.base = Some(base.to_owned());
     }
+    if let Some(paths) = input["findings"].as_array() {
+        for p in paths.iter().filter_map(Value::as_str).map(str::trim).filter(|p| !p.is_empty()) {
+            args.findings.push(args.repo.join(p)); // an absolute path stays as it is
+        }
+    }
     // One review at a time: a new one replaces the old.
     if let Some(old) = open.lock().unwrap().take() {
-        old.stop();
+        old.stop("a newer open_review");
     }
     let prepared = crate::prepare(&args, Some(link.clone())).await?;
     link.attach(prepared.state.events.clone());
     let url = prepared.url.clone();
     let files = prepared.state.file_count();
-    *open.lock().unwrap() = Some(prepared.state.clone());
+    let state = prepared.state.clone();
+    *open.lock().unwrap() = Some(state.clone());
     if !args.no_open {
         crate::open_browser(&url);
     }
@@ -499,7 +524,7 @@ async fn open_review(args: &crate::Args, input: &Value, link: &Arc<Link>, open: 
     let serving = link.clone();
     tokio::spawn(async move {
         let _ = prepared.serve().await;
-        serving.closed(review);
+        serving.closed(review, state.outcome());
     });
     Ok(format!(
         "review-master is open at {url} ({files} changed files). Now serve it: call `wait_for_requests`, answer each \
@@ -511,6 +536,23 @@ When the reviewer asks for a code change, edit the files; the review shows the e
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn wait_for_requests_tells_a_closed_review_from_one_never_opened() {
+        let (out, _sent) = mpsc::unbounded_channel();
+        let link = Link::new(out, Duration::from_secs(60));
+        let none = link.wait_for_requests(&json!({ "timeout_seconds": 0 })).await.unwrap();
+        assert_eq!(none, "No review is open: none was opened yet (call `open_review`). Stop waiting.");
+        // A review replaced by a newer one closing says nothing about the newer one.
+        let old = link.opened();
+        let new = link.opened();
+        link.closed(old, "Review closed by a newer open_review: exited without submitting.".into());
+        let open = link.wait_for_requests(&json!({ "timeout_seconds": 0 })).await.unwrap();
+        assert!(open.starts_with("Nothing yet"), "{open}");
+        link.closed(new, "Review closed by the reviewer (Exit): submitted (approve, 2 comments) at https://x/pull/1.".into());
+        let closed = link.wait_for_requests(&json!({})).await.unwrap();
+        assert_eq!(closed, "Review closed by the reviewer (Exit): submitted (approve, 2 comments) at https://x/pull/1. Stop waiting: the review is over.");
+    }
 
     #[test]
     fn initialize_declares_the_channel_and_permission_relay() {
@@ -578,10 +620,9 @@ mod tests {
 
         let waiting = wait(link.clone());
         tokio::time::sleep(Duration::from_millis(50)).await;
-        link.closed(review + 1); // an older review ending does not close the open one
-        link.closed(review);
+        link.closed(review, "Review closed by the reviewer (Exit): exited without submitting.".into());
         let got = tokio::time::timeout(Duration::from_secs(5), waiting).await.expect("woken by the close").unwrap();
-        assert!(got.starts_with("No review is open"), "{got}");
+        assert!(got.starts_with("Review closed by the reviewer (Exit): exited without submitting."), "{got}");
         cancel.notify_one();
         assert_eq!(turn.await.unwrap().unwrap_err(), "cancelled");
     }

@@ -18,7 +18,8 @@ import { createInterface } from 'node:readline';
 const [bin, demo, ...extra] = process.argv.slice(2);
 const log = join(dirname(process.env.FAKE_GH_OUT), `harness-${process.env.FAKE_CLAUDE_MODE || 'channel'}.log`);
 const note = line => appendFileSync(log, line + '\n');
-const rm = spawn(bin, ['--mcp', ...extra], { cwd: demo, stdio: ['pipe', 'pipe', 'inherit'] });
+// Started outside the repository: open_review's `repo` names the checkout.
+const rm = spawn(bin, ['--mcp', ...extra], { cwd: dirname(process.env.FAKE_GH_OUT), stdio: ['pipe', 'pipe', 'inherit'] });
 rm.on('exit', code => { note(`exit ${code}`); process.exit(0); });
 process.on('SIGTERM', () => { rm.kill(); process.exit(0); });
 
@@ -82,12 +83,18 @@ async function answer(kind, id, content) {
 const init = await call('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'fake-claude', version: '0' } });
 note(`initialized ${JSON.stringify(init.result.capabilities.experimental)}`);
 send({ method: 'notifications/initialized' });
-note(`open ${await tool('open_review', { local: true })}`);
+// An LLM review handed over at open time, from outside the repository; `repo` names the checkout.
+const findings = join(dirname(process.env.FAKE_GH_OUT), 'session-review.md');
+writeFileSync(findings, '### [major] Clamp ignores negative values (src/math.js:13)\nThe lower bound is never checked.\n');
+note(`open ${await tool('open_review', { local: true, repo: demo, findings: [findings] })}`);
 if (waitMode) {
   // Serve the review the way a session without channels does: wait, answer, repeat.
   for (;;) {
     const text = await tool('wait_for_requests', { timeout_seconds: 60 });
-    if (text.startsWith('No review is open')) break;
+    if (text.startsWith('Review closed') || text.startsWith('No review is open')) {
+      note(`closed ${text}`);
+      break;
+    }
     for (const m of text.matchAll(/<request request_id="([^"]+)" kind="([^"]+)">\n([\s\S]*?)\n<\/request>/g)) await answer(m[2], m[1], m[3]);
   }
 }

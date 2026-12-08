@@ -229,9 +229,15 @@ claude
   open too, and the first answer counts. Each request is answered once, whichever way it
   arrived.
 - `open_review` takes the same choices as the command line: the local changes (default),
-  `base`, or a pull/merge request as `target`. The engine dialog lists the session as
-  *Claude Code session*; switching to another engine works as usual (the session is never
-  saved as the default).
+  `base`, a pull/merge request as `target` (resolved against `repo`, a checkout path;
+  default the session's working directory), and `findings`: paths of LLM reviews to show
+  on the code, like `--findings`. The engine dialog lists the session as *Claude Code
+  session*; switching to another engine works as usual (the session is never saved as
+  the default).
+- When the review closes, `wait_for_requests` (and `close_review`) says how it ended — who
+  closed it and what was submitted, e.g. `Review closed by the reviewer (Exit): submitted
+  (approve, 3 comments) at https://github.com/…/pull/7.` or `…: exited without
+  submitting.` — and before any review was opened it says so instead.
 
 ## Requirements
 

@@ -16,6 +16,9 @@ export default async page => {
   check('the session is the engine', await q(() => document.querySelector('#engine-chip').textContent === 'Claude Code session'));
   await page.waitFor(() => document.querySelector('#summary-card .summary-text'), 8000);
   check('summary written by the session', await q(() => document.querySelector('#summary-card .summary-text').textContent.includes('Session summary')));
+  const imported = await q(() => fetch('/api/findings').then(r => r.json()));
+  check('open_review took the review\'s findings, and the checkout from `repo`', imported.sources.includes('session-review.md') &&
+    imported.findings.some(f => f.path === 'src/math.js' && f.line === 13 && f.severity === 'major'), JSON.stringify(imported));
 
   const ask = async text => {
     const before = await q(() => document.querySelectorAll('.msg.assistant').length);
@@ -43,6 +46,17 @@ export default async page => {
 
   if (mode === 'wait') {
     check('served without channels: requests came through wait_for_requests', !harness().includes('tool-error wait_for_requests'), harness());
+    // Save the review, then Exit: the session hears that the review closed, and with what.
+    await q(() => { window.confirm = () => true; document.querySelector('#btn-review').click(); });
+    await page.waitFor(() => document.querySelector('.review-actions .btn.primary'));
+    await q(() => { const ta = document.querySelector('.review-summary'); ta.value = 'Looks fine.'; ta.dispatchEvent(new Event('input')); document.querySelector('.review-actions .btn.primary').click(); });
+    await page.waitFor(() => document.querySelector('#banner .banner.ok'), 5000);
+    await q(() => document.querySelector('#btn-exit').click());
+    await page.waitFor(() => document.querySelector('.stopped'), 5000);
+    const t0 = Date.now();
+    while (!harness().includes('closed ') && Date.now() - t0 < 5000) await page.sleep(100);
+    check('the session hears the review closed, by whom and with what',
+      /closed Review closed by the reviewer \(Exit\): saved the local review \(1 comment\) to .*review-.*\.md\. Stop waiting: the review is over\./.test(harness()), harness());
     if (fails) throw new Error(fails + ' failed');
     return; // Claude Code relays permission prompts only to channels
   }

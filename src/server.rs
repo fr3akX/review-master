@@ -74,6 +74,11 @@ pub struct AppState {
     threads: Mutex<Threads>,
     jobs: Mutex<Jobs>,
     submitted: Mutex<Option<String>>,
+    /// What was submitted (or saved), in order: how the review ended, for the Claude Code
+    /// session (`wait_for_requests` after the close).
+    outcomes: Mutex<Vec<String>>,
+    /// Who stopped serving, when it was not the reviewer's Exit.
+    stopped_by: Mutex<Option<&'static str>>,
     /// Review comments already on the PR, fetched on first use.
     comments: Mutex<Option<Vec<Value>>>,
     /// Stops the server: the UI's Exit (Ctrl-C does the same in the terminal).
@@ -195,6 +200,8 @@ impl AppState {
             threads: Mutex::new(Threads::load(threads_file)),
             jobs: Mutex::default(),
             submitted: Mutex::new(None),
+            outcomes: Mutex::default(),
+            stopped_by: Mutex::new(None),
             comments: Mutex::new(None),
             shutdown: Notify::new(),
         })
@@ -250,9 +257,18 @@ impl AppState {
         }
     }
 
-    /// Stop serving (Exit in the UI, or Claude Code closing the review).
-    pub fn stop(&self) {
+    /// Stop serving: `by` says who (the reviewer's Exit, Claude Code closing the review, …).
+    pub fn stop(&self, by: &'static str) {
+        self.stopped_by.lock().unwrap().get_or_insert(by);
         self.shutdown.notify_one();
+    }
+
+    /// How the review ended: what was submitted, and who closed it.
+    pub fn outcome(&self) -> String {
+        let by = self.stopped_by.lock().unwrap().unwrap_or("the reviewer (Exit)");
+        let done = self.outcomes.lock().unwrap();
+        let what = if done.is_empty() { "exited without submitting".to_owned() } else { done.join("; then ") };
+        format!("Review closed by {by}: {what}.")
     }
 
     /// Files in the review now.
@@ -455,6 +471,11 @@ fn fail(status: StatusCode, msg: impl Into<String>) -> (StatusCode, Json<Value>)
     (status, Json(json!({ "error": msg.into() })))
 }
 
+/// "1 comment", "3 comments".
+fn plural(n: usize, word: &str) -> String {
+    format!("{n} {word}{}", if n == 1 { "" } else { "s" })
+}
+
 pub async fn serve(listener: TcpListener, state: Arc<AppState>) -> std::io::Result<()> {
     let app = Router::new()
         .route("/", get(|| asset("text/html; charset=utf-8", include_str!("../web/index.html"))))
@@ -581,7 +602,7 @@ async fn events(State(st): State<Arc<AppState>>) -> axum::response::sse::Sse<imp
 async fn shutdown(State(st): State<Arc<AppState>>) -> Json<Value> {
     tokio::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-        st.shutdown.notify_one();
+        st.stop("the reviewer (Exit)");
     });
     Json(json!({}))
 }
@@ -2213,12 +2234,19 @@ async fn submit(State(st): State<Arc<AppState>>, Json(req): Json<SubmitRequest>)
     if inline.is_empty() && fallback.is_empty() && empty {
         return Err(fail(StatusCode::BAD_REQUEST, format!("nothing to submit: {excluded_drafts} draft(s) sit on files excluded from this review")));
     }
+    let comments = inline.len() + fallback.len();
+    let label = match event {
+        post::Event::Comment => "comment",
+        post::Event::Approve => "approve",
+        post::Event::RequestChanges => "request changes",
+    };
     let (pref, meta, head, body) = (pref.clone(), meta.clone(), st.change().head_sha.clone(), req.body.clone());
     let (url, warning) = tokio::task::spawn_blocking(move || post::submit(&pref, &meta, &model, &head, event, &body, &inline, &fallback))
         .await
         .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .map_err(|e| fail(StatusCode::BAD_GATEWAY, e))?;
     *st.submitted.lock().unwrap() = Some(url.clone());
+    st.outcomes.lock().unwrap().push(format!("submitted ({label}, {}) at {url}", plural(comments, "comment")));
     // Submitted drafts are done; drafts on excluded files survive for a later review.
     {
         let mut drafts = st.drafts.lock().unwrap();
@@ -2251,6 +2279,7 @@ fn save_local_review(st: &AppState, summary: &str) -> ApiResult {
     fs::write(&file, &markdown).map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("cannot write {}: {e}", file.display())))?;
     let path = file.display().to_string();
     *st.submitted.lock().unwrap() = Some(path.clone());
+    st.outcomes.lock().unwrap().push(format!("saved the local review ({}) to {path}", plural(items.len(), "comment")));
     {
         let mut drafts = st.drafts.lock().unwrap();
         let scope = st.scope.lock().unwrap();
