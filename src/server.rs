@@ -955,9 +955,9 @@ fn voice_schema() -> Value {
                     "properties": {
                         "type": { "type": "string", "enum": ["comment", "open", "next_file", "previous_file", "viewed"] },
                         "path": nullable("string", "the file to comment on, open or mark viewed (viewed: null means the file on screen)"),
-                        "line": nullable("integer", "comment: last line of the commented lines; open: the line to show"),
-                        "start": nullable("integer", "comment: first line of a multi-line range, else null"),
-                        "side": { "type": ["string", "null"], "enum": ["RIGHT", "LEFT", null], "description": "comment: RIGHT for new or unchanged lines, LEFT for deleted ones" },
+                        "line": nullable("integer", "comment: last line of the commented lines; open: the (last) line to show"),
+                        "start": nullable("integer", "comment or open: first line of a multi-line range, else null"),
+                        "side": { "type": ["string", "null"], "enum": ["RIGHT", "LEFT", null], "description": "comment or open: RIGHT for new or unchanged lines, LEFT for deleted ones" },
                         "severity": { "type": ["string", "null"], "enum": ["blocker", "major", "minor", "nit", null] },
                         "body": nullable("string", "comment: the review comment, Markdown"),
                     }
@@ -971,11 +971,12 @@ fn voice_schema() -> Value {
 struct VoiceAnswer {
     spoken: String,
     answer: String,
-    actions: Vec<VoiceAction>,
+    actions: Vec<PageAction>,
 }
 
+/// A step in the review page an engine asked for (voice actions, chat answers).
 #[derive(Deserialize)]
-struct VoiceAction {
+struct PageAction {
     #[serde(rename = "type")]
     kind: String,
     #[serde(default)]
@@ -1004,7 +1005,7 @@ reviewer asked for, unused fields null:\n\
 - `comment`: a draft review comment, posted only when the reviewer submits the review: `path`, `line` (and `start` \
 for a range), `side` RIGHT for new or unchanged lines or LEFT for deleted ones, `severity`, and `body` worded as review \
 feedback. Comment on lines of the change.\n\
-- `open`: show `path`, at `line` if given.\n\
+- `open`: show `path`, at `line` if given (`start` for a range, `side` LEFT for deleted lines), highlighted.\n\
 - `next_file`, `previous_file`: move through the changed files.\n\
 - `viewed`: mark `path` (null: the file on screen) as viewed.\n\
 Say in `spoken` what you did.\n";
@@ -1090,16 +1091,19 @@ fn engine_draft(st: &AppState, path: Option<&str>, line: Option<u64>, start: Opt
     }
 }
 
-/// Carry out the engine's page actions that happen here (draft comments); the page does
+/// Carry out the engine's page steps that happen here (draft comments); the page does
 /// the rest. Each comes back with a `note` saying what was done.
-fn apply_voice_actions(st: &AppState, actions: &[VoiceAction]) -> Vec<Value> {
+fn apply_page_actions(st: &AppState, actions: &[PageAction]) -> Vec<Value> {
     let mut out = Vec::new();
     for a in actions {
         let path = a.path.as_deref().map(str::trim).filter(|p| !p.is_empty());
         match a.kind.as_str() {
             "comment" => out.push(engine_draft(st, path, a.line, a.start, a.side.as_deref(), a.severity.as_deref(), a.body.as_deref())),
             "open" => match path {
-                Some(path) => out.push(json!({ "type": "open", "path": path, "line": a.line, "note": format!("Opened {path}") })),
+                Some(path) => out.push(json!({
+                    "type": "open", "path": path, "line": a.line, "start": a.start.filter(|&s| Some(s) != a.line),
+                    "side": if a.side.as_deref() == Some("LEFT") { "LEFT" } else { "RIGHT" }, "note": format!("Opened {path}"),
+                })),
                 None => out.push(json!({ "type": "open", "error": "open needs a path" })),
             },
             "next_file" => out.push(json!({ "type": "next_file", "note": "Moved to the next file" })),
@@ -1171,7 +1175,7 @@ async fn live_turn(st: &Arc<AppState>, n: u64, request: &str) -> Result<LiveDone
     let effort = st.effort();
     let out = engine.turn::<VoiceAnswer>(&session, &prompt, &voice_schema(), effort.as_deref(), &job.cancel, |line| job.push(line)).await;
     let result = out.map(|o| {
-        let actions = apply_voice_actions(st, &o.answer.actions);
+        let actions = apply_page_actions(st, &o.answer.actions);
         (o.answer, actions)
     });
     {
@@ -1699,7 +1703,7 @@ fn chat_schema() -> Value {
     json!({
         "type": "object",
         "additionalProperties": false,
-        "required": ["answer", "comments"],
+        "required": ["answer", "comments", "actions"],
         "properties": {
             "answer": { "type": "string", "minLength": 1, "description": "the reply, concise Markdown" },
             "comments": {
@@ -1718,6 +1722,22 @@ fn chat_schema() -> Value {
                         "body": { "type": "string", "minLength": 1, "description": "the comment, worded as review feedback, Markdown" }
                     }
                 }
+            },
+            "actions": {
+                "type": "array",
+                "description": "steps in the reviewer's page, in order: show code (highlighted), move through files, mark viewed; empty when not needed",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["type", "path", "line", "start", "side"],
+                    "properties": {
+                        "type": { "type": "string", "enum": ["open", "next_file", "previous_file", "viewed"] },
+                        "path": { "type": ["string", "null"], "description": "open: the file to show; viewed: the file to mark (null: the one on screen)" },
+                        "line": { "type": ["integer", "null"], "description": "open: the (last) line to show and highlight, null for the file's top" },
+                        "start": { "type": ["integer", "null"], "description": "open: the first line of a highlighted range, else null" },
+                        "side": { "type": ["string", "null"], "enum": ["RIGHT", "LEFT", null], "description": "open: RIGHT for new or unchanged lines, LEFT for deleted ones" }
+                    }
+                }
             }
         }
     })
@@ -1728,6 +1748,8 @@ struct ChatAnswer {
     answer: String,
     #[serde(default)]
     comments: Vec<ChatComment>,
+    #[serde(default)]
+    actions: Vec<PageAction>,
 }
 
 #[derive(Deserialize)]
@@ -1838,7 +1860,12 @@ When the reviewer asks you to draft review comments (or to turn something into a
 `comments`: `path`, `line` (the last line; `start` the first line of a range, else null), `side` RIGHT for new \
 or unchanged lines or LEFT for deleted ones, `severity` (blocker, major, minor or nit) and `body`, worded as \
 review feedback. Comment on lines of the change; they become drafts the reviewer edits and submits. Say in \
-`answer` what you drafted. Otherwise leave `comments` empty.\n",
+`answer` what you drafted. Otherwise leave `comments` empty.\n\
+You can also steer the reviewer's page with `actions`, carried out in order when your answer arrives: `open` shows \
+`path` at `line` (`start` for a range; `side` LEFT for deleted lines) with those lines highlighted, in the diff or, \
+for code outside it, the file viewer; `next_file` and `previous_file` move through the changed files; `viewed` marks \
+`path` (null: the file on screen) viewed. Use them when the reviewer asks to be shown or taken somewhere, or when \
+showing the code you explain helps (the last `open` is where they end up); otherwise leave `actions` empty.\n",
     );
     p.push_str(&format!("\nQuestion: {question}\n"));
     p
@@ -1969,7 +1996,10 @@ async fn chat(State(st): State<Arc<AppState>>, Json(req): Json<ChatRequest>) -> 
         let mut threads = st2.threads.lock().unwrap();
         let thread = threads.by_id.get_mut(&thread_id);
         let result = out.map(|out| {
-            let ChatAnswer { mut answer, comments } = out.answer;
+            let ChatAnswer { mut answer, comments, actions } = out.answer;
+            // Comments have their own field; page steps run in the reviewer's page.
+            let actions: Vec<PageAction> = actions.into_iter().filter(|a| a.kind != "comment").collect();
+            let actions = apply_page_actions(&st2, &actions);
             let drafts: Vec<Value> = comments
                 .iter()
                 .map(|c| engine_draft(&st2, Some(&c.path), Some(c.line), c.start, c.side.as_deref(), c.severity.as_deref(), Some(&c.body)))
@@ -1984,7 +2014,7 @@ async fn chat(State(st): State<Arc<AppState>>, Json(req): Json<ChatRequest>) -> 
             if let Some(t) = thread {
                 t.messages.push(("assistant".to_owned(), answer.clone()));
             }
-            json!({ "answer": answer, "drafts": drafts })
+            json!({ "answer": answer, "drafts": drafts, "actions": actions })
         });
         if let Some(t) = threads.by_id.get_mut(&thread_id) {
             t.busy = false;

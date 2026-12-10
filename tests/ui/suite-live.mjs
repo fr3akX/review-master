@@ -143,5 +143,16 @@ export default async page => {
   check('a chat answer drafts the comment it was asked for', d.path === 'src/store/cache.rs' && d.line === 17 && d.severity === 'nit' && d.side === 'RIGHT' && d.body.includes('&mut self'), JSON.stringify(d));
   await page.waitFor(() => [...document.querySelectorAll('#messages .msg.assistant')].pop()?.textContent.includes('Drafted a nit comment on src/store/cache.rs:17'), 5000);
   check('the answer says what was drafted', true);
+
+  // ── chat: the engine shows code — scrolled to and highlighted, and it stays while you type
+  await page.waitFor(() => document.querySelector('#chat-send').textContent === 'Send' && !document.querySelector('#chat-send').disabled);
+  await q(() => { const ta = document.querySelector('#chat-input'); ta.value = 'Show me the TTL type'; ta.dispatchEvent(new Event('input')); document.querySelector('#chat-send').click(); });
+  await page.waitFor(() => S.sel && S.sel.pane.path === 'src/store/ttl.rs', 10000);
+  const shown = await q(() => ({ start: S.sel.start, line: S.sel.line, side: S.sel.side, marked: S.sel.marked.length,
+    inView: (() => { const r = S.sel.marked[0].getBoundingClientRect(); return r.top >= 0 && r.bottom <= innerHeight; })() }));
+  check('a chat answer shows the code it explains: scrolled to, lines highlighted', shown.start === 3 && shown.line === 6 && shown.side === 'RIGHT' && shown.marked === 4 && shown.inView, JSON.stringify(shown));
+  await page.clickSel('#chat-input');
+  check('typing the next question keeps the highlight', await q(() => S.sel && S.sel.pane.path === 'src/store/ttl.rs' && S.sel.marked.every(tr => tr.classList.contains('sel'))),
+    JSON.stringify(await q(() => S.sel ? { path: S.sel.pane.path, line: S.sel.line, marked: S.sel.marked.length, on: S.sel.marked.filter(tr => tr.classList.contains('sel')).length, snippet: S.sel.snippet } : null)));
   if (fails) throw new Error(fails + ' check(s) failed');
 };

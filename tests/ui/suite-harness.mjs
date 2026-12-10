@@ -34,6 +34,8 @@ export default async page => {
   const drafted = await ask('Please draft a comment on the clamp');
   await page.waitFor(() => S.drafts.some(d => d.path === 'src/math.js' && d.line === 13 && d.severity === 'major'), 5000);
   check('the session drafts the review comment it was asked for', drafted.includes('Drafted a major comment on src/math.js:13'), drafted);
+  await page.waitFor(() => S.sel && S.sel.pane.path === 'src/math.js' && S.sel.line === 6, 5000);
+  check('the session takes the reviewer to the line, highlighted', true);
 
   // A fix: the session edits the worktree; the page shows it without reloading.
   await q(() => { window.__samePage = true; });

@@ -13,7 +13,10 @@ head commit — or just at your **local changes**, and it opens a local web UI:
   (see [Claude Code](#claude-code-the-session-that-opened-the-review));
 - **the chat drafts review comments** when you ask ("draft a major comment on this
   lock"): each lands as a draft on its lines, with a severity, for you to edit or drop
-  before submitting — with every engine, the Claude Code session included;
+  before submitting — with every engine, the Claude Code session included. It also
+  **steers the page**: it scrolls to the code it explains and highlights those lines
+  (they stay selected, so "this" in your next question means them), moves to the next or
+  previous file, marks files viewed;
 - a generated **PR summary** (why the change, things to note, change outline
   with clickable citations) appears at the top while you browse — cached per
   head commit, regenerate on demand;
@@ -133,10 +136,12 @@ Releases are built by GitHub Actions with
 publish:
 
 ```sh
-# bump `version` in Cargo.toml, then:
+# bump `version` in Cargo.toml, add a `## [0.2.0] - <date>` section to CHANGELOG.md, then:
 cargo build && git commit -am "Release 0.2.0"
 git tag v0.2.0 && git push origin main v0.2.0
 ```
+
+dist uses that version's `CHANGELOG.md` section as the GitHub release notes.
 
 The tag triggers builds for the four targets and a GitHub release with the
 archives, checksums and `review-master-installer.sh`. After changing

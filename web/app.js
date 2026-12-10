@@ -915,7 +915,7 @@ function liveEvent(ev) {
     } else {
       const notes = (ev.actions || []).map(a => a.note || a.error).filter(Boolean);
       L.last = { kind: 'answer', who: 'Engine', text: [ev.spoken, ...notes].join(' · ') };
-      runLiveActions(ev.actions || []);
+      runPageActions(ev.actions || []);
     }
     refreshThreads().catch(() => {});
     reloadLiveThread(L);
@@ -925,14 +925,27 @@ function liveEvent(ev) {
   renderLive();
 }
 
-// The engine's steps that happen in the page; comments are drafts the server saved.
-async function runLiveActions(actions) {
+// Show lines the engine pointed at: scrolled to and selected, so they stay highlighted
+// (and "this" in the next question means them) until the reviewer selects elsewhere.
+async function showLines(path, side, line, start = null) {
+  side = side || 'RIGHT';
+  const from = start ?? line;
+  await revealLine(path, side, from, start != null ? line : null);
+  const pane = S.viewer && S.viewer.path === path ? S.viewer.pane : S.files.get(path)?.pane;
+  const viewerSide = S.viewer && S.viewer.path === path ? 'RIGHT' : side; // the file viewer shows the head
+  if (pane && pane.rows.get(anchorKey(viewerSide, from))) setSel(pane, viewerSide, from, line);
+}
+
+// The engine's steps that happen in the page (voice actions, chat answers); comments are
+// drafts the server saved.
+async function runPageActions(actions) {
   let drafted = false;
   for (const a of actions) {
     if (a.error) continue;
     if (a.type === 'comment') drafted = true;
     else if (a.type === 'open') {
-      if (a.line) await revealLine(a.path, 'RIGHT', a.line);
+      navPush();
+      if (a.line) await showLines(a.path, a.side, a.line, a.start ?? null);
       else if (S.files.has(a.path)) jumpToFile(S.files.get(a.path));
       else await openViewer(a.path);
     } else if (a.type === 'next_file' || a.type === 'previous_file') {
@@ -3285,7 +3298,8 @@ function onDocMouseDown(e) {
     else setSel(pane, a.side, a.line, a.line);
     S.dragging = true;
     hidePopover();
-  } else if (S.sel && !e.target.closest('.popover')) {
+  } else if (S.sel && !e.target.closest('.popover, .drawer, #live-panel, #topbar, .modal, #toasts, #permissions')) {
+    // Clicks in the chat (or other panels) keep the selection: the next question can be about it.
     clearSel();
   }
 }
@@ -4082,6 +4096,8 @@ async function sendChat() {
       if (viewing()) updateActivity(job.act);
     });
     job.answer = result.answer || null;
+    // Steps the engine took in the page: show code (highlighted), move through files.
+    if (result.actions && result.actions.length) runPageActions(result.actions).catch(() => {});
     // Draft comments the engine wrote: on the code, counted in the Review drawer.
     const drafted = (result.drafts || []).filter(d => d.draft != null).length;
     if (drafted) {

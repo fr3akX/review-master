@@ -181,9 +181,12 @@ const server = http.createServer((req, res) => {
       ] }] }
       : isSummary
         ? { summary: '## Why the change\nCache entries can now expire and hits are counted.\n## Special things to note\n- `get` takes `&mut self` now, see `src/store/cache.rs:16`.\n## Change outline\n```\nsrc/store/ttl.rs   new Ttl type\nsrc/store/cache.rs hit counter\n```\n' }
-        : /draft/i.test((/(?:^|\n)(?:Question|Follow-up question from the reviewer): (.*)/.exec(text) || [, ''])[1])
-          ? { answer: 'Drafted a nit on the hit counter.', comments: [{ path: 'src/store/cache.rs', line: 17, start: null, side: 'RIGHT', severity: 'nit', body: 'Counting hits makes `get` take `&mut self`.' }] }
-          : { answer: 'It counts hits in `src/store/cache.rs:17` and the TTL lives in `src/store/ttl.rs:3-6`.\n\n```rust\nself.hits += 1;\n```', comments: [] };
+        : (() => {
+          const question = (/(?:^|\n)(?:Question|Follow-up question from the reviewer): (.*)/.exec(text) || [, ''])[1];
+          if (/draft/i.test(question)) return { answer: 'Drafted a nit on the hit counter.', comments: [{ path: 'src/store/cache.rs', line: 17, start: null, side: 'RIGHT', severity: 'nit', body: 'Counting hits makes `get` take `&mut self`.' }], actions: [] };
+          if (/show/i.test(question)) return { answer: 'Here is the `Ttl` type.', comments: [], actions: [{ type: 'open', path: 'src/store/ttl.rs', line: 6, start: 3, side: 'RIGHT' }] };
+          return { answer: 'It counts hits in `src/store/cache.rs:17` and the TTL lives in `src/store/ttl.rs:3-6`.\n\n```rust\nself.hits += 1;\n```', comments: [], actions: [] };
+        })();
     res.end(JSON.stringify({ choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: JSON.stringify(answer) } }], usage: {} }));
   });
 });

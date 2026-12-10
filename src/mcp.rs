@@ -142,7 +142,8 @@ impl Link {
         let id = format!("r{}", self.next.fetch_add(1, Ordering::Relaxed));
         let how = if kind == "chat" {
             "Answer with the `reply` tool: this request_id and `answer` (Markdown); draft review comments the reviewer \
-asked for go in `comments` (each: path, line, start or null, side RIGHT/LEFT, severity, body)."
+asked for go in `comments` (each: path, line, start or null, side RIGHT/LEFT, severity, body); steps in the \
+reviewer's page in `actions` (open: show path at line, highlighted; next_file; previous_file; viewed)."
                 .to_owned()
         } else {
             format!("Answer with the `reply` tool: this request_id and `result`, a JSON object matching this schema:\n{schema}")
@@ -193,11 +194,13 @@ asked for go in `comments` (each: path, line, start or null, side RIGHT/LEFT, se
         let value = if p.kind == "chat" {
             match (&args["answer"], &args["result"]) {
                 (Value::String(text), _) if !text.trim().is_empty() => {
-                    json!({ "answer": text, "comments": args.get("comments").filter(|c| !c.is_null()).cloned().unwrap_or_else(|| json!([])) })
+                    let list = |name: &str| args.get(name).filter(|c| !c.is_null()).cloned().unwrap_or_else(|| json!([]));
+                    json!({ "answer": text, "comments": list("comments"), "actions": list("actions") })
                 }
                 (_, Value::Object(o)) => {
                     let mut o = o.clone();
                     o.entry("comments").or_insert_with(|| json!([]));
+                    o.entry("actions").or_insert_with(|| json!([]));
                     Value::Object(o)
                 }
                 _ => return Err("kind=chat needs `answer`: the reply in Markdown".into()),
@@ -351,6 +354,21 @@ fn tools() -> Value {
                                 "body": { "type": "string" }
                             },
                             "required": ["path", "line", "start", "side", "severity", "body"]
+                        }
+                    },
+                    "actions": {
+                        "type": "array",
+                        "description": "kind=chat: steps in the reviewer's page, in order: open (show `path` at `line`, `start` for a range, highlighted), next_file, previous_file, viewed (`path`, null: the file on screen)",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "type": { "type": "string", "enum": ["open", "next_file", "previous_file", "viewed"] },
+                                "path": { "type": ["string", "null"] },
+                                "line": { "type": ["integer", "null"] },
+                                "start": { "type": ["integer", "null"] },
+                                "side": { "type": ["string", "null"], "enum": ["RIGHT", "LEFT", null] }
+                            },
+                            "required": ["type", "path", "line", "start", "side"]
                         }
                     },
                     "result": { "type": "object", "description": "Other kinds: the JSON object the request's schema asks for" }
