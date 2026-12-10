@@ -2,6 +2,19 @@
 
 Each release's section also becomes its GitHub release notes.
 
+## [0.14.0] - 2026-12-10
+
+### Added
+- Scratch pad (`s`, **Pad** in the header): the engine draws cards of Markdown with
+  Mermaid diagrams when a picture explains better or when asked (**Draw** next to Send in
+  the chat, or by voice). `path:line` in a card's text and in diagram nodes opens the code;
+  later questions can revise a card; each keeps the question it came from. Saved per
+  review; **Wide** gives diagrams room. Works with every engine; the Claude Code session
+  sends cards as `pad` in its `reply`.
+
+### Fixed
+- Mermaid diagrams in rendered Markdown no longer clip labels with long words.
+
 ## [0.13.0] - 2026-12-10
 
 ### Added

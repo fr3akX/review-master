@@ -48,6 +48,8 @@ pub struct AppState {
     summary_file: PathBuf,
     flows: Mutex<FlowsState>,
     flows_file: PathBuf,
+    /// The scratch pad: notes and diagrams the engine draws for the reviewer.
+    pad: Mutex<PadStore>,
     findings: Mutex<findings::Store>,
     /// The engine for new turns; switching replaces it while turns already running
     /// finish on the one they started with.
@@ -154,6 +156,7 @@ impl AppState {
         threads_file: PathBuf,
         findings_file: PathBuf,
         flows_file: PathBuf,
+        pad_file: PathBuf,
         lsp: Lsp,
         voice: crate::voice::VoiceConfig,
     ) -> Arc<AppState> {
@@ -185,6 +188,7 @@ impl AppState {
             summary_file,
             flows: Mutex::new(FlowsState { key: stored_flows.as_ref().map(|_| key.clone()), flows: stored_flows, job: None }),
             flows_file,
+            pad: Mutex::new(PadStore::load(pad_file)),
             findings: Mutex::new(findings::Store::load(findings_file)),
             engine: Mutex::new(Arc::new(engine.engine)),
             effort: Mutex::new(engine.effort),
@@ -544,6 +548,8 @@ pub async fn serve(listener: TcpListener, state: Arc<AppState>) -> std::io::Resu
         .route("/api/scope", post_to(set_scope))
         .route("/api/summary", get(get_summary).post(regenerate_summary))
         .route("/api/flows", get(get_flows).post(generate_flows))
+        .route("/api/pad", get(pad_cards))
+        .route("/api/pad/{id}", delete(delete_pad_card))
         .route("/api/findings", get(list_findings).post(import_findings).delete(remove_findings))
         .route("/api/findings/{id}", post_to(set_finding_status))
         .route("/api/folds", get(folds))
@@ -979,7 +985,7 @@ fn voice_schema() -> Value {
     json!({
         "type": "object",
         "additionalProperties": false,
-        "required": ["spoken", "answer", "actions"],
+        "required": ["spoken", "answer", "actions", "pad"],
         "properties": {
             "spoken": { "type": "string", "minLength": 1, "description": "what the voice says back: one to three short spoken sentences, plain words, no Markdown or code" },
             "answer": { "type": "string", "description": "the full reply for the screen, concise Markdown citing path:line; empty when `spoken` says it all" },
@@ -1000,7 +1006,8 @@ fn voice_schema() -> Value {
                         "body": nullable("string", "comment: the review comment, Markdown"),
                     }
                 }
-            }
+            },
+            "pad": pad_schema()
         }
     })
 }
@@ -1010,6 +1017,8 @@ struct VoiceAnswer {
     spoken: String,
     answer: String,
     actions: Vec<PageAction>,
+    #[serde(default)]
+    pad: Vec<PadEntry>,
 }
 
 /// A step in the review page an engine asked for (voice actions, chat answers).
@@ -1046,7 +1055,9 @@ feedback. Comment on lines of the change.\n\
 - `open`: show `path`, at `line` if given (`start` for a range, `side` LEFT for deleted lines), highlighted.\n\
 - `next_file`, `previous_file`: move through the changed files.\n\
 - `viewed`: mark `path` (null: the file on screen) as viewed.\n\
-Say in `spoken` what you did.\n";
+Say in `spoken` what you did.\n\
+`pad`: when a picture helps (a flow, a call sequence, how parts relate) or the reviewer asks to see or draw something, \
+draw it on the scratch pad (see below); say in `spoken` that it is on the pad. Otherwise leave it empty.\n";
 
 /// What the page shows, for a request: the file in view and the selection.
 fn view_block(st: &AppState, v: &LiveView) -> String {
@@ -1097,8 +1108,10 @@ fn live_prompt(st: &AppState, request: &str, first: bool) -> String {
             p.push_str(&format!("\nExcluded from this review (the reviewer chose not to review them; ignore them): {}\n", out.join(", ")));
         }
         p.push_str(LIVE_RULES);
+        p.push_str(PAD_RULES);
     }
     p.push_str(&view_block(st, &view));
+    p.push_str(&pad_context(st));
     p.push_str(&format!("\nSpoken request: {request}\n"));
     p
 }
@@ -1213,7 +1226,8 @@ async fn live_turn(st: &Arc<AppState>, n: u64, request: &str) -> Result<LiveDone
     let effort = st.effort();
     let out = engine.turn::<VoiceAnswer>(&session, &prompt, &voice_schema(), effort.as_deref(), &job.cancel, |line| job.push(line)).await;
     let result = out.map(|o| {
-        let actions = apply_page_actions(st, &o.answer.actions);
+        let mut actions = apply_page_actions(st, &o.answer.actions);
+        actions.extend(apply_pad(st, &o.answer.pad, Some(thread_id), request));
         (o.answer, actions)
     });
     {
@@ -1741,7 +1755,7 @@ fn chat_schema() -> Value {
     json!({
         "type": "object",
         "additionalProperties": false,
-        "required": ["answer", "comments", "actions"],
+        "required": ["answer", "comments", "actions", "pad"],
         "properties": {
             "answer": { "type": "string", "minLength": 1, "description": "the reply, concise Markdown" },
             "comments": {
@@ -1776,7 +1790,8 @@ fn chat_schema() -> Value {
                         "side": { "type": ["string", "null"], "enum": ["RIGHT", "LEFT", null], "description": "open: RIGHT for new or unchanged lines, LEFT for deleted ones" }
                     }
                 }
-            }
+            },
+            "pad": pad_schema()
         }
     })
 }
@@ -1788,6 +1803,8 @@ struct ChatAnswer {
     comments: Vec<ChatComment>,
     #[serde(default)]
     actions: Vec<PageAction>,
+    #[serde(default)]
+    pad: Vec<PadEntry>,
 }
 
 #[derive(Deserialize)]
@@ -2017,6 +2034,8 @@ async fn chat(State(st): State<Arc<AppState>>, Json(req): Json<ChatRequest>) -> 
     };
     // The reviewer's own Claude Code session may change the code when asked.
     let prompt = if kind == EngineKind::Session { format!("{prompt}{SESSION_CHAT_NOTE}") } else { prompt };
+    let prompt = format!("{prompt}{PAD_RULES}{}", pad_context(&st));
+    let question = req.question.clone();
     let job = new_job(&mut st.jobs.lock().unwrap());
     let job_id = job.id;
     {
@@ -2034,7 +2053,7 @@ async fn chat(State(st): State<Arc<AppState>>, Json(req): Json<ChatRequest>) -> 
         let mut threads = st2.threads.lock().unwrap();
         let thread = threads.by_id.get_mut(&thread_id);
         let result = out.map(|out| {
-            let ChatAnswer { mut answer, comments, actions } = out.answer;
+            let ChatAnswer { mut answer, comments, actions, pad } = out.answer;
             // Comments have their own field; page steps run in the reviewer's page.
             let actions: Vec<PageAction> = actions.into_iter().filter(|a| a.kind != "comment").collect();
             let actions = apply_page_actions(&st2, &actions);
@@ -2042,7 +2061,8 @@ async fn chat(State(st): State<Arc<AppState>>, Json(req): Json<ChatRequest>) -> 
                 .iter()
                 .map(|c| engine_draft(&st2, Some(&c.path), Some(c.line), c.start, c.side.as_deref(), c.severity.as_deref(), Some(&c.body)))
                 .collect();
-            let notes: Vec<&str> = drafts.iter().filter_map(|d| d["note"].as_str().or(d["error"].as_str())).collect();
+            let drawn = apply_pad(&st2, &pad, Some(thread_id), &question);
+            let notes: Vec<&str> = drafts.iter().chain(&drawn).filter_map(|d| d["note"].as_str().or(d["error"].as_str())).collect();
             if !notes.is_empty() {
                 answer.push_str("\n\n");
                 for note in notes {
@@ -2052,7 +2072,7 @@ async fn chat(State(st): State<Arc<AppState>>, Json(req): Json<ChatRequest>) -> 
             if let Some(t) = thread {
                 t.messages.push(("assistant".to_owned(), answer.clone()));
             }
-            json!({ "answer": answer, "drafts": drafts, "actions": actions })
+            json!({ "answer": answer, "drafts": drafts, "actions": actions, "pad": drawn })
         });
         if let Some(t) = threads.by_id.get_mut(&thread_id) {
             t.busy = false;
@@ -2657,6 +2677,169 @@ async fn generate_flows(State(st): State<Arc<AppState>>) -> ApiResult {
     Ok(Json(json!({ "job": job_id })))
 }
 
+// ---- scratch pad ------------------------------------------------------------
+// Cards the engine draws for the reviewer (Markdown with Mermaid diagrams), from chat
+// answers and voice requests; `path:line` in the text and in diagram labels links to the
+// code. Kept per review, like the chats.
+
+/// Most cards a pad keeps (the oldest go), and the size of one card's Markdown.
+const MAX_PAD_CARDS: usize = 100;
+const MAX_PAD_MARKDOWN: usize = 100_000;
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct PadCard {
+    id: u64,
+    title: String,
+    markdown: String,
+    /// The conversation it came from, and the question asked there.
+    #[serde(default)]
+    thread: Option<u64>,
+    #[serde(default)]
+    question: Option<String>,
+    /// Seconds since the Unix epoch, of the last change.
+    updated: u64,
+}
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct PadStore {
+    next: u64,
+    cards: Vec<PadCard>,
+    #[serde(skip)]
+    file: PathBuf,
+}
+
+impl PadStore {
+    fn load(file: PathBuf) -> PadStore {
+        let mut store: PadStore = fs::read(&file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        store.file = file;
+        store
+    }
+
+    fn save(&self) {
+        if let Ok(bytes) = serde_json::to_vec_pretty(self) {
+            let _ = fs::write(&self.file, bytes);
+        }
+    }
+}
+
+/// A card the engine draws: new, or a revision of card `card`.
+#[derive(Deserialize)]
+struct PadEntry {
+    title: String,
+    markdown: String,
+    #[serde(default)]
+    card: Option<u64>,
+}
+
+fn pad_schema() -> Value {
+    json!({
+        "type": "array",
+        "description": "cards for the scratch pad beside the chat (notes and diagrams); empty when nothing is drawn",
+        "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["title", "markdown", "card"],
+            "properties": {
+                "title": { "type": "string", "minLength": 1, "description": "a short title" },
+                "markdown": { "type": "string", "minLength": 1, "description": "the card: Markdown, ```mermaid blocks for diagrams, path:line citations" },
+                "card": { "type": ["integer", "null"], "description": "the number of an existing card this replaces, else null" }
+            }
+        }
+    })
+}
+
+const PAD_RULES: &str = "\nThe reviewer also has a scratch pad beside the chat, where you can draw. When a picture explains \
+better than prose (a flow, a call or request sequence, a state machine, how types or modules relate, before/after), or \
+when the reviewer asks you to draw, visualize, sketch or put something on the pad, add a card to `pad`: a short \
+`title` and `markdown` (Markdown; ```mermaid blocks for diagrams: flowchart, sequenceDiagram, classDiagram, \
+stateDiagram-v2; quote node labels that contain punctuation, e.g. A[\"parse() src/a.rs:12\"]). Write `path:line` \
+citations in the text and in node labels: the reviewer clicks them to open the code. To revise a card, give its \
+number in `card` (same title or a new one); else `card` is null. Keep `answer` short when the pad carries the \
+explanation. Otherwise leave `pad` empty.\n";
+
+/// The pad's cards, for a prompt: so the engine can revise them.
+fn pad_context(st: &AppState) -> String {
+    let pad = st.pad.lock().unwrap();
+    if pad.cards.is_empty() {
+        return String::new();
+    }
+    let list: Vec<String> = pad.cards.iter().map(|c| format!("#{} \"{}\"", c.id, c.title)).collect();
+    format!("\nScratch pad cards so far: {}.\n", list.join(", "))
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// Put the engine's cards on the pad (`thread` and `question`: where they came from) and
+/// tell open pages; each comes back with a `note` saying what was drawn, or an `error`.
+fn apply_pad(st: &AppState, entries: &[PadEntry], thread: Option<u64>, question: &str) -> Vec<Value> {
+    if entries.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut drawn = Vec::new();
+    {
+        let mut pad = st.pad.lock().unwrap();
+        for e in entries {
+            let title: String = e.title.trim().chars().take(200).collect();
+            if title.is_empty() || e.markdown.trim().is_empty() {
+                out.push(json!({ "type": "pad", "error": "a pad card needs a title and Markdown" }));
+                continue;
+            }
+            if e.markdown.len() > MAX_PAD_MARKDOWN {
+                out.push(json!({ "type": "pad", "error": format!("the card \"{title}\" is longer than {MAX_PAD_MARKDOWN} bytes") }));
+                continue;
+            }
+            let question = Some(question.trim().chars().take(500).collect::<String>()).filter(|q| !q.is_empty());
+            let (id, verb) = match e.card.and_then(|id| pad.cards.iter_mut().find(|c| c.id == id)) {
+                Some(c) => {
+                    c.title.clone_from(&title);
+                    c.markdown.clone_from(&e.markdown);
+                    c.thread = thread.or(c.thread);
+                    c.question = question.or(c.question.take());
+                    c.updated = now_secs();
+                    (c.id, "Updated")
+                }
+                None => {
+                    pad.next += 1;
+                    let id = pad.next;
+                    pad.cards.push(PadCard { id, title: title.clone(), markdown: e.markdown.clone(), thread, question, updated: now_secs() });
+                    if pad.cards.len() > MAX_PAD_CARDS {
+                        pad.cards.remove(0);
+                    }
+                    (id, "Drew")
+                }
+            };
+            drawn.push(id);
+            out.push(json!({ "type": "pad", "card": id, "note": format!("{verb} \u{201c}{title}\u{201d} on the scratch pad (#{id})") }));
+        }
+        pad.save();
+    }
+    if !drawn.is_empty() {
+        let _ = st.events.send(json!({ "type": "pad", "cards": drawn }));
+    }
+    out
+}
+
+async fn pad_cards(State(st): State<Arc<AppState>>) -> Json<Value> {
+    Json(json!(st.pad.lock().unwrap().cards))
+}
+
+async fn delete_pad_card(State(st): State<Arc<AppState>>, UrlPath(id): UrlPath<u64>) -> ApiResult {
+    {
+        let mut pad = st.pad.lock().unwrap();
+        let before = pad.cards.len();
+        pad.cards.retain(|c| c.id != id);
+        if pad.cards.len() == before {
+            return Err(fail(StatusCode::NOT_FOUND, format!("no pad card {id}")));
+        }
+        pad.save();
+    }
+    let _ = st.events.send(json!({ "type": "pad", "cards": [] }));
+    Ok(Json(json!({})))
+}
+
 // ---- imported findings ------------------------------------------------------
 
 /// Every finding, with why it could not become an inline comment (`anchor_problem`),
@@ -2871,6 +3054,32 @@ async fn folds(State(st): State<Arc<AppState>>, Query(q): Query<PathQuery>) -> A
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn assert_strict(schema: &Value, at: &str) {
+        if let Some(props) = schema["properties"].as_object() {
+            let mut keys: Vec<&str> = props.keys().map(String::as_str).collect();
+            let mut required: Vec<&str> = schema["required"].as_array().map(|r| r.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+            keys.sort_unstable();
+            required.sort_unstable();
+            assert_eq!(required, keys, "{at}: strict structured output requires every property");
+            assert_eq!(schema["additionalProperties"], json!(false), "{at}: strict structured output forbids extra properties");
+            for (k, v) in props {
+                assert_strict(v, &format!("{at}.{k}"));
+            }
+        }
+        if schema.get("items").is_some() {
+            assert_strict(&schema["items"], &format!("{at}[]"));
+        }
+    }
+
+    /// Codex sends answer schemas as strict structured outputs (OpenAI rejects others).
+    #[test]
+    fn answer_schemas_are_strict_structured_outputs() {
+        assert_strict(&chat_schema(), "chat");
+        assert_strict(&voice_schema(), "voice");
+        assert_strict(&summary_schema(), "summary");
+        assert_strict(&crate::flows::schema(), "flows");
+    }
 
     #[test]
     fn an_edit_reports_the_lines_it_added_or_newly_deleted() {

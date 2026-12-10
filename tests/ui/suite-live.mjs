@@ -154,5 +154,39 @@ export default async page => {
   await page.clickSel('#chat-input');
   check('typing the next question keeps the highlight', await q(() => S.sel && S.sel.pane.path === 'src/store/ttl.rs' && S.sel.marked.every(tr => tr.classList.contains('sel'))),
     JSON.stringify(await q(() => S.sel ? { path: S.sel.pane.path, line: S.sel.line, marked: S.sel.marked.length, on: S.sel.marked.filter(tr => tr.classList.contains('sel')).length, snippet: S.sel.snippet } : null)));
+
+  // ── scratch pad: Draw asks for a card; it links to the code, in its text and its diagram
+  await page.waitFor(() => !document.querySelector('#chat-draw').disabled);
+  await q(() => { window.confirm = () => true; document.querySelector('#chat-new').click(); });
+  await q(() => { const ta = document.querySelector('#chat-input'); ta.value = 'How does a lookup count hits?'; ta.dispatchEvent(new Event('input')); document.querySelector('#chat-draw').click(); });
+  await page.waitFor(() => [...document.querySelectorAll('#messages .msg.assistant')].pop()?.textContent.includes('on the scratch pad (#1)'), 10000);
+  check('while chatting, the pad stays a click away: a link in the answer, a toast',
+    await q(() => S.drawer === 'chat' && !!document.querySelector('#messages a.pad-ref[data-card="1"]') && !!document.querySelector('#toasts a.pad-ref') && document.querySelector('#pad-count').textContent === '1'));
+  check('the question asked for a drawing', await q(() => [...document.querySelectorAll('#messages .msg.user')].pop().textContent.includes('(Draw it on the scratch pad.)')));
+  await q(() => document.querySelector('#messages a.pad-ref').click());
+  await page.waitFor(() => S.drawer === 'pad' && document.querySelectorAll('#pad-body .pad-card svg .pad-link').length >= 2, 15000);
+  const card = await q(() => {
+    const c = document.querySelector('#pad-body .pad-card');
+    return { title: c.querySelector('.pad-title').textContent, from: c.querySelector('.pad-from').textContent, textRef: c.querySelector('.pad-doc > p a.code-ref')?.dataset.path,
+      nodes: [...c.querySelectorAll('svg .pad-link')].map(n => `${n.dataset.path}:${n.dataset.line}`) };
+  });
+  check('the card: title, its question, a code link in the text, clickable diagram nodes',
+    card.title === 'Cache lookup' && card.from.startsWith('From: How does a lookup count hits?') && card.textRef === 'src/store/cache.rs' &&
+    JSON.stringify(card.nodes) === JSON.stringify(['src/store/cache.rs:16', 'src/store/cache.rs:17']), JSON.stringify(card));
+  await page.shot('pad');
+  await q(() => [...document.querySelectorAll('#pad-body svg .pad-link')].find(n => n.dataset.line === '17').dispatchEvent(new MouseEvent('click', { bubbles: true })));
+  await page.waitFor(() => { const s = [...document.querySelectorAll('section.file')].find(x => x.querySelector('.file-head').textContent.includes('cache.rs')); return s && s.querySelector('tr[data-new="17"].flash'); }, 5000);
+  check('clicking a diagram node opens its code', true);
+  // A follow-up revises the card it is told about, with the pad open.
+  await q(() => { const ta = document.querySelector('#chat-input'); ta.value = 'Please redraw it as a sequence'; ta.dispatchEvent(new Event('input')); document.querySelector('#chat-send').click(); });
+  await page.waitFor(() => S.pad.cards.length === 1 && S.pad.cards[0].title === 'Lookup sequence', 10000);
+  await page.waitFor(() => document.querySelector('#pad-body .pad-title')?.textContent === 'Lookup sequence' && document.querySelector('#pad-body svg'), 10000);
+  check('a revision replaces the card', true);
+  await q(() => document.querySelector('#pad-wide').click());
+  check('Wide gives the pad room, and the diff keeps some', await q(() => document.body.classList.contains('pad-wide') && document.querySelector('#pad-drawer').getBoundingClientRect().width > 600 && document.querySelector('#main').getBoundingClientRect().width >= 470),
+    String(await q(() => document.querySelector('#pad-drawer').getBoundingClientRect().width)));
+  await q(() => document.querySelector('#pad-body .pad-card .icon-btn').click());
+  await page.waitFor(() => !document.querySelector('#pad-body .pad-card') && document.querySelector('#pad-count').hidden, 5000);
+  check('a card can be deleted', true);
   if (fails) throw new Error(fails + ' check(s) failed');
 };

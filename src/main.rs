@@ -442,6 +442,7 @@ async fn prepare(args: &Args, session: Option<std::sync::Arc<mcp::Link>>) -> Res
         cache_dir.join(format!("threads-{draft_key}.json")),
         cache_dir.join(format!("findings-{draft_key}.json")),
         cache_dir.join(format!("flows-{draft_key}.json")),
+        cache_dir.join(format!("pad-{draft_key}.json")),
         lsp,
         cfg.voice.clone().unwrap_or_default(),
     );

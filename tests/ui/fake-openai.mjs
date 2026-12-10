@@ -164,10 +164,10 @@ const server = http.createServer((req, res) => {
       if (liveLog) appendFileSync(liveLog, JSON.stringify(seen) + '\n');
       const act = (type, extra = {}) => ({ type, path: null, line: null, start: null, side: null, severity: null, body: null, ...extra });
       const voice = /comment/i.test(request)
-        ? { spoken: 'I left a nit on the hit counter.', answer: '', actions: [act('comment', { path: 'src/store/cache.rs', line: 17, side: 'RIGHT', severity: 'nit', body: 'Counting hits needs `&mut self` here.' })] }
+        ? { spoken: 'I left a nit on the hit counter.', answer: '', actions: [act('comment', { path: 'src/store/cache.rs', line: 17, side: 'RIGHT', severity: 'nit', body: 'Counting hits needs `&mut self` here.' })], pad: [] }
         : /next file/i.test(request)
-          ? { spoken: 'On to the next file.', answer: '', actions: [act('next_file')] }
-          : { spoken: 'It counts cache hits.', answer: 'It counts hits in `src/store/cache.rs:17`.', actions: [] };
+          ? { spoken: 'On to the next file.', answer: '', actions: [act('next_file')], pad: [] }
+          : { spoken: 'It counts cache hits.', answer: 'It counts hits in `src/store/cache.rs:17`.', actions: [], pad: [] };
       return res.end(JSON.stringify({ choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: JSON.stringify(voice) } }], usage: {} }));
     }
     const step = (path, line, end_line, kind, title, change = '') => ({ path, line, end_line, kind, title, detail: `${title}, in detail.`, change });
@@ -183,9 +183,19 @@ const server = http.createServer((req, res) => {
         ? { summary: '## Why the change\nCache entries can now expire and hits are counted.\n## Special things to note\n- `get` takes `&mut self` now, see `src/store/cache.rs:16`.\n## Change outline\n```\nsrc/store/ttl.rs   new Ttl type\nsrc/store/cache.rs hit counter\n```\n' }
         : (() => {
           const question = (/(?:^|\n)(?:Question|Follow-up question from the reviewer): (.*)/.exec(text) || [, ''])[1];
-          if (/draft/i.test(question)) return { answer: 'Drafted a nit on the hit counter.', comments: [{ path: 'src/store/cache.rs', line: 17, start: null, side: 'RIGHT', severity: 'nit', body: 'Counting hits makes `get` take `&mut self`.' }], actions: [] };
-          if (/show/i.test(question)) return { answer: 'Here is the `Ttl` type.', comments: [], actions: [{ type: 'open', path: 'src/store/ttl.rs', line: 6, start: 3, side: 'RIGHT' }] };
-          return { answer: 'It counts hits in `src/store/cache.rs:17` and the TTL lives in `src/store/ttl.rs:3-6`.\n\n```rust\nself.hits += 1;\n```', comments: [], actions: [] };
+          const none = { comments: [], actions: [], pad: [] };
+          if (/redraw/i.test(question)) {
+            // Revises the card it was told about.
+            const card = +((/Scratch pad cards so far: #(\d+)/.exec(text) || [])[1] || 0) || null;
+            return { ...none, answer: 'Redrew it as a sequence.', pad: [{ title: 'Lookup sequence', card, markdown: '```mermaid\nsequenceDiagram\n  Caller->>Cache: get(key) src/store/cache.rs:16\n  Cache-->>Caller: value\n```\n' }] };
+          }
+          if (text.includes('(Draw it on the scratch pad.)')) {
+            return { ...none, answer: 'Drew the lookup.', pad: [{ title: 'Cache lookup', card: null,
+              markdown: 'A lookup counts a hit, see `src/store/cache.rs:17`.\n\n```mermaid\nflowchart LR\n  A["get() src/store/cache.rs:16"] --> B["count hit src/store/cache.rs:17"]\n  B --> C[return]\n```\n' }] };
+          }
+          if (/draft/i.test(question)) return { ...none, answer: 'Drafted a nit on the hit counter.', comments: [{ path: 'src/store/cache.rs', line: 17, start: null, side: 'RIGHT', severity: 'nit', body: 'Counting hits makes `get` take `&mut self`.' }] };
+          if (/show/i.test(question)) return { ...none, answer: 'Here is the `Ttl` type.', actions: [{ type: 'open', path: 'src/store/ttl.rs', line: 6, start: 3, side: 'RIGHT' }] };
+          return { ...none, answer: 'It counts hits in `src/store/cache.rs:17` and the TTL lives in `src/store/ttl.rs:3-6`.\n\n```rust\nself.hits += 1;\n```' };
         })();
     res.end(JSON.stringify({ choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: JSON.stringify(answer) } }], usage: {} }));
   });

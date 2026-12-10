@@ -143,7 +143,9 @@ impl Link {
         let how = if kind == "chat" {
             "Answer with the `reply` tool: this request_id and `answer` (Markdown); draft review comments the reviewer \
 asked for go in `comments` (each: path, line, start or null, side RIGHT/LEFT, severity, body); steps in the \
-reviewer's page in `actions` (open: show path at line, highlighted; next_file; previous_file; viewed)."
+reviewer's page in `actions` (open: show path at line, highlighted; next_file; previous_file; viewed); scratch pad \
+cards in `pad` (each: title, markdown with ```mermaid diagrams and path:line citations, card: an existing card's \
+number to replace, or null)."
                 .to_owned()
         } else {
             format!("Answer with the `reply` tool: this request_id and `result`, a JSON object matching this schema:\n{schema}")
@@ -195,12 +197,13 @@ reviewer's page in `actions` (open: show path at line, highlighted; next_file; p
             match (&args["answer"], &args["result"]) {
                 (Value::String(text), _) if !text.trim().is_empty() => {
                     let list = |name: &str| args.get(name).filter(|c| !c.is_null()).cloned().unwrap_or_else(|| json!([]));
-                    json!({ "answer": text, "comments": list("comments"), "actions": list("actions") })
+                    json!({ "answer": text, "comments": list("comments"), "actions": list("actions"), "pad": list("pad") })
                 }
                 (_, Value::Object(o)) => {
                     let mut o = o.clone();
                     o.entry("comments").or_insert_with(|| json!([]));
                     o.entry("actions").or_insert_with(|| json!([]));
+                    o.entry("pad").or_insert_with(|| json!([]));
                     Value::Object(o)
                 }
                 _ => return Err("kind=chat needs `answer`: the reply in Markdown".into()),
@@ -369,6 +372,19 @@ fn tools() -> Value {
                                 "side": { "type": ["string", "null"], "enum": ["RIGHT", "LEFT", null] }
                             },
                             "required": ["type", "path", "line", "start", "side"]
+                        }
+                    },
+                    "pad": {
+                        "type": "array",
+                        "description": "kind=chat: cards for the reviewer's scratch pad (notes and diagrams): Markdown with ```mermaid blocks; path:line citations, in text and node labels, link to the code",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "title": { "type": "string" },
+                                "markdown": { "type": "string" },
+                                "card": { "type": ["integer", "null"], "description": "an existing card's number to replace, else null" }
+                            },
+                            "required": ["title", "markdown", "card"]
                         }
                     },
                     "result": { "type": "object", "description": "Other kinds: the JSON object the request's schema asks for" }

@@ -785,6 +785,25 @@ body.drawer-open .viewer { right: var(--drawer-w); }
 .mermaid-box svg { max-width: 100%; height: auto; }
 .mermaid-error { margin-bottom: 4px; color: var(--red); font-size: 12px; }
 .mermaid-scratch { position: fixed; top: 0; left: -100000px; width: 1200px; visibility: hidden; }
+/* Labels are sized where Mermaid lays them out (the scratch element): the drawn diagram must
+   not inherit other text metrics (rendered Markdown's line height, breaking anywhere, margins). */
+.mermaid-box, .mermaid-scratch { font: 14px/1.5 var(--sans); overflow-wrap: normal; word-break: normal; }
+.mermaid-box p, .mermaid-scratch p { margin: 0; }
+/* scratch pad: cards of notes and diagrams; a wide drawer on request */
+body.pad-wide { --drawer-w: min(60vw, 1000px, calc(100vw - var(--side-w) - 480px)); }
+#pad-wide.on { border-color: var(--accent); color: var(--accent); }
+#pad-body { display: flex; flex-direction: column; gap: 12px; padding: 12px; }
+.pad-card { padding: 8px 0 4px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--panel); }
+.pad-card.flash { animation: flash 1.8s ease-out; }
+.pad-head { display: flex; align-items: center; gap: 8px; padding: 0 12px; }
+.pad-num { color: var(--fg-faint); font: 12px var(--mono); }
+.pad-title { margin: 0; font-size: 14px; }
+.pad-from { display: block; max-width: 100%; margin: 2px 12px 6px; overflow: hidden; color: var(--fg-dim); font-size: 12px; text-align: left; text-overflow: ellipsis; white-space: nowrap; }
+.pad-doc { padding: 0 12px; }
+.pad-doc > :first-child { margin-top: 4px; }
+.pad-link { cursor: pointer; }
+.pad-link:hover :is(rect, polygon, circle, ellipse, path.basic), .pad-link:focus :is(rect, polygon, circle, ellipse, path.basic) { stroke: var(--accent) !important; stroke-width: 2px !important; }
+text.pad-link, .pad-link text { text-decoration: underline; }
 
 .file-notes {
   margin: 8px 12px;

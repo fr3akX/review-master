@@ -23,6 +23,7 @@
       <button id="btn-help" class="btn" type="button" title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts">?</button>
       <button id="btn-chat" class="btn" type="button" title="Chat (c)">Chat</button>
       <button id="btn-findings" class="btn" type="button" title="LLM findings (f)">Findings <span id="findings-badge" class="count-badge" hidden>0</span></button>
+      <button id="btn-pad" class="btn" type="button" title="Scratch pad: notes and diagrams the engine drew (s)">Pad <span id="pad-count" class="count-badge" hidden>0</span></button>
       <button id="btn-review" class="btn primary" type="button" title="Review drawer (r)">Review <span id="draft-count" class="count-badge" hidden>0</span></button>
       <button id="btn-exit" class="btn" type="button" title="Stop review-master and close this tab">Exit</button>
     </div>
@@ -77,6 +78,7 @@
           <div class="compose-row">
             <span id="chat-hint" class="hint"></span>
             <span class="spacer"></span>
+            <button id="chat-draw" class="btn small" type="button" title="Ask, and have the answer drawn on the scratch pad (a diagram with links to the code)">Draw</button>
             <button id="chat-send" class="btn primary small" type="button">Send</button>
           </div>
         </div>
@@ -101,6 +103,17 @@
         <button class="icon-btn" type="button" data-close aria-label="Close">×</button>
       </div>
       <div id="findings-body" class="drawer-body"></div>
+    </aside>
+
+    <aside id="pad-drawer" class="drawer" aria-label="Scratch pad" hidden>
+      <div class="resizer" data-resize="drawer" title="Drag to resize, double-click to reset"></div>
+      <div class="drawer-head">
+        <h2>Scratch pad</h2>
+        <span class="spacer"></span>
+        <button id="pad-wide" class="btn small" type="button" title="Give the pad more room">Wide</button>
+        <button class="icon-btn" type="button" data-close aria-label="Close">×</button>
+      </div>
+      <div id="pad-body" class="drawer-body"></div>
     </aside>
   </div>
 

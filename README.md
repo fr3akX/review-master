@@ -18,6 +18,12 @@ head commit — or just at your **local changes**, and it opens a local web UI:
   **steers the page**: it scrolls to the code it explains and highlights those lines
   (they stay selected, so "this" in your next question means them), moves to the next or
   previous file, marks files viewed;
+- a **scratch pad** (`s`, or **Pad** in the header) where the engine draws for you: when
+  a picture explains better — a flow, a call sequence, how the parts relate — or you ask
+  it to (**Draw** next to Send), the answer becomes a card of Markdown with Mermaid
+  diagrams. `path:line` in the card's text and in diagram nodes opens the code; a later
+  question can revise the card. Cards keep the question they came from, and are saved
+  per review; **Wide** gives diagrams room;
 - a generated **PR summary** (why the change, things to note, change outline
   with clickable citations) appears at the top while you browse — cached per
   head commit, regenerate on demand;

@@ -55,6 +55,7 @@ const S = {
   live: null, // the live voice conversation: { phase, pc, stream, audio, captions, requests, muted, voice }
   focus: false, // focus mode: follow edits on disk (local reviews)
   edited: new Map(), // path → [[side, line]] the last edit touched (focus mode marks them)
+  pad: { cards: [], els: new Map(), wide: false }, // scratch pad: cards, their rendered elements by id, wide drawer
   io: null, // IntersectionObserver that lazily loads diffs
   sym: null, // { el } — open symbol (LSP) popup
   foldOverrides: new Map(), // "path|foldKey" → open: per-fold choices since the last tests-toggle flip (persisted)
@@ -443,6 +444,7 @@ function connectEvents() {
     else if (ev.type === 'permission') addPermission(ev.prompt);
     else if (ev.type === 'permission-done') dropPermission(ev.request_id);
     else if (ev.type.startsWith('live-')) liveEvent(ev);
+    else if (ev.type === 'pad') padEvent(ev).catch(() => {});
     else if (ev.type === 'stopped') S.events.close();
   };
 }
@@ -1117,6 +1119,194 @@ async function followEdits(ev) {
   await revealLine(target, first[0], first[1]);
   const pane = S.files.get(target)?.pane;
   if (pane) markEdits(pane);
+}
+
+// ───────────── scratch pad ─────────────
+// Cards the engine draws, from chat answers and voice requests: Markdown through marked
+// and DOMPurify, ```mermaid diagrams, and `path:line` citations that open the code — in the
+// text and in diagram labels (a node citing code is clickable). Newest first.
+
+const PAD_WIDE_KEY = 'review-master:pad-wide';
+
+async function loadPad() {
+  try {
+    S.pad.cards = (await api('GET', '/api/pad', undefined, true)) || [];
+  } catch {
+    return;
+  }
+  const n = S.pad.cards.length;
+  $('#pad-count').hidden = !n;
+  $('#pad-count').textContent = String(n);
+  renderPad();
+}
+
+// Cards were drawn (or deleted): show a new one, unless the reviewer is in another drawer
+// (the chat, a call): then it is a click away.
+async function padEvent(ev) {
+  await loadPad();
+  const id = (ev.cards || [])[0];
+  const card = id != null && S.pad.cards.find(c => c.id === id);
+  if (!card) return;
+  if (!S.drawer || S.drawer === 'pad') return openPadCard(id);
+  toast(h('span', {}, `Drew \u201c${card.title}\u201d on the scratch pad · `,
+    h('a', { href: '#', class: 'pad-ref', 'data-card': String(id) }, 'Show')), 'ok', 8000);
+}
+
+function openPadCard(id) {
+  if (S.drawer !== 'pad') openDrawer('pad');
+  const entry = S.pad.els.get(id);
+  if (!entry) return;
+  entry.el.scrollIntoView({ block: 'start' });
+  flash(entry.el);
+}
+
+function applyPadWide() {
+  document.body.classList.toggle('pad-wide', S.drawer === 'pad' && S.pad.wide);
+  const b = $('#pad-wide');
+  b.classList.toggle('on', S.pad.wide);
+  b.textContent = S.pad.wide ? 'Narrow' : 'Wide';
+}
+
+function togglePadWide() {
+  S.pad.wide = !S.pad.wide;
+  savePref(PAD_WIDE_KEY, S.pad.wide);
+  applyPadWide();
+}
+
+function renderPad() {
+  if (S.drawer !== 'pad') return;
+  const body = $('#pad-body');
+  if (!S.pad.cards.length) {
+    S.pad.els = new Map();
+    body.replaceChildren(h('div', { class: 'empty' },
+      'Nothing drawn yet. Ask in the chat to draw or visualize something — a flow, a call sequence, how the parts relate — or use Draw there: the engine puts it here, linked to the code.'));
+    return;
+  }
+  // Cards keep their drawn diagrams until they change.
+  const els = new Map();
+  const nodes = [...S.pad.cards].reverse().map(c => {
+    let entry = S.pad.els.get(c.id);
+    if (!entry || entry.updated !== c.updated || entry.markdown !== c.markdown || entry.title !== c.title) {
+      entry = { updated: c.updated, markdown: c.markdown, title: c.title, el: padCardEl(c) };
+    }
+    els.set(c.id, entry);
+    return entry.el;
+  });
+  S.pad.els = els;
+  body.replaceChildren(...nodes);
+  drawMermaid(body).then(() => linkDiagrams(body)).catch(() => {});
+}
+
+function padCardEl(c) {
+  const html = window.marked && window.DOMPurify ? DOMPurify.sanitize(mdHtml(c.markdown), MD_SANITIZE) : md(c.markdown);
+  const doc = h('div', { class: 'md-doc pad-doc', html });
+  prepCodeBlocks(doc);
+  for (const a of doc.querySelectorAll('a[href]')) {
+    const href = a.getAttribute('href');
+    const m = /^\.?\/?((?:[\w.-]+\/)*[\w.-]+\.\w+)(?::(\d+)(?:-(\d+))?)?$/.exec(href);
+    if (m) {
+      Object.assign(a.dataset, { path: m[1], line: m[2] || '1' }, m[3] ? { end: m[3] } : {});
+      a.className = 'code-ref';
+      a.href = '#';
+    } else {
+      a.target = '_blank';
+      a.rel = 'noopener noreferrer';
+    }
+  }
+  linkTextRefs(doc);
+  const when = new Date(c.updated * 1000);
+  return h('article', { class: 'pad-card', 'data-card': String(c.id) },
+    h('div', { class: 'pad-head' },
+      h('span', { class: 'pad-num' }, `#${c.id}`),
+      h('h3', { class: 'pad-title' }, c.title),
+      h('span', { class: 'spacer' }),
+      h('span', { class: 'dim', title: when.toLocaleString() }, relTime(when.toISOString())),
+      h('button', { class: 'icon-btn', title: 'Delete this card', 'aria-label': `Delete ${c.title}`, onclick: () => deletePadCard(c) }, '×')),
+    c.question && h('button', {
+      class: 'link-btn pad-from', disabled: c.thread == null, title: 'Open the conversation in Chat',
+      onclick: () => openThread(c.thread),
+    }, `From: ${c.question}`),
+    doc);
+}
+
+async function deletePadCard(c) {
+  if (!confirm(`Delete \u201c${c.title}\u201d from the scratch pad?`)) return;
+  await api('DELETE', `/api/pad/${c.id}`).catch(() => {});
+  await loadPad();
+}
+
+// `path:line` citations in a rendered card's text (code spans included, code blocks and
+// links not) become links to the code.
+function linkTextRefs(root) {
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+    acceptNode: n => (n.parentElement.closest('a, pre, .mermaid-box') ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT),
+  });
+  const texts = [];
+  for (let n; (n = walker.nextNode());) texts.push(n);
+  for (const t of texts) {
+    const s = t.nodeValue;
+    const re = new RegExp(CODE_REF.source, 'g');
+    const parts = [];
+    let at = 0;
+    for (let m; (m = re.exec(s));) {
+      if (m.index > at) parts.push(document.createTextNode(s.slice(at, m.index)));
+      const a = h('a', { class: 'code-ref', href: '#', title: `Open ${m[1]}` }, m[0]);
+      Object.assign(a.dataset, { path: m[1], line: m[2] }, m[3] ? { end: m[3] } : {});
+      parts.push(a);
+      at = m.index + m[0].length;
+    }
+    if (!parts.length) continue;
+    if (at < s.length) parts.push(document.createTextNode(s.slice(at)));
+    t.replaceWith(...parts);
+  }
+}
+
+// In drawn diagrams, a node, group or label whose text cites `path:line` opens that code.
+function linkDiagrams(root) {
+  // A label's lines (<br/>) are separate text nodes: joined with spaces, a citation on its
+  // own line does not run into the line before.
+  const labelText = el => {
+    const parts = [];
+    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+    for (let n; (n = walker.nextNode());) parts.push(n.nodeValue);
+    return parts.join(' ');
+  };
+  for (const svg of root.querySelectorAll('.mermaid-box[data-drawn="ok"] svg:not([data-linked])')) {
+    svg.dataset.linked = '1';
+    const linked = [];
+    for (const el of svg.querySelectorAll('g.node, g.cluster, g.edgeLabel, text, .noteText, .messageText')) {
+      if (linked.some(l => l.contains(el))) continue;
+      const m = new RegExp(CODE_REF.source).exec(labelText(el));
+      if (!m) continue;
+      linked.push(el);
+      el.classList.add('pad-link');
+      Object.assign(el.dataset, { path: m[1], line: m[2] }, m[3] ? { end: m[3] } : {});
+      el.setAttribute('role', 'link');
+      el.setAttribute('tabindex', '0');
+      const tip = document.createElementNS('http://www.w3.org/2000/svg', 'title');
+      tip.textContent = `Open ${m[0]}`;
+      el.prepend(tip);
+    }
+  }
+}
+
+function onPadClick(e) {
+  const node = e.target instanceof Element && e.target.closest('.pad-link');
+  if (!node || (e.type === 'keydown' && e.key !== 'Enter')) return;
+  e.preventDefault();
+  openCodeRef(node.dataset.path, +node.dataset.line, node.dataset.end ? +node.dataset.end : null);
+}
+
+// Draw: the question goes as usual, asking for the answer on the scratch pad.
+function drawChat() {
+  const input = $('#chat-input');
+  if (!input.value.trim()) {
+    input.focus();
+    toast('Say what to draw, e.g. "the request flow through the cache"', 'info', 4000);
+    return;
+  }
+  input.value = `${input.value.trim()}\n\n(Draw it on the scratch pad.)`;
+  sendChat();
 }
 
 // ───────────── engine dialog ─────────────
@@ -2579,9 +2769,9 @@ function repoPath(base, ref) {
 
 const mdSlug = text => text.trim().toLowerCase().replace(/[^\p{L}\p{N}\s-]/gu, '').replace(/\s/g, '-');
 
-// Code highlighting, Mermaid placeholders, repository images and links, heading anchors,
-// and Comment buttons on blocks the diff has lines of.
-function finishMdDoc(fs, doc) {
+// Code blocks of rendered Markdown: ```mermaid becomes a placeholder drawMermaid fills,
+// the rest is highlighted.
+function prepCodeBlocks(doc) {
   for (const code of doc.querySelectorAll('pre > code')) {
     const lang = ((code.className.match(/language-([\w+#.-]+)/) || [])[1] || '').toLowerCase();
     const pre = code.parentElement;
@@ -2594,6 +2784,12 @@ function finishMdDoc(fs, doc) {
       code.innerHTML = hlCode(code.textContent, hlLang(lang));
     }
   }
+}
+
+// Code highlighting, Mermaid placeholders, repository images and links, heading anchors,
+// and Comment buttons on blocks the diff has lines of.
+function finishMdDoc(fs, doc) {
+  prepCodeBlocks(doc);
   for (const img of doc.querySelectorAll('img[src]')) {
     const path = repoPath(fs.path, img.getAttribute('src'));
     if (path) img.src = `/api/image?path=${qpath(path)}`;
@@ -3945,15 +4141,19 @@ function openDrawer(name) {
   $('#chat-drawer').hidden = name !== 'chat';
   $('#review-drawer').hidden = name !== 'review';
   $('#findings-drawer').hidden = name !== 'findings';
+  $('#pad-drawer').hidden = name !== 'pad';
   document.body.classList.toggle('drawer-open', !!name);
   $('#btn-chat').classList.toggle('on', name === 'chat');
   $('#btn-review').classList.toggle('on', name === 'review');
   $('#btn-findings').classList.toggle('on', name === 'findings');
+  $('#btn-pad').classList.toggle('on', name === 'pad');
+  applyPadWide();
   if (name === 'chat') {
     renderThreadList();
     renderConvo();
   } else if (name === 'review') renderReview();
   else if (name === 'findings') renderFindingsDrawer();
+  else if (name === 'pad') renderPad();
 }
 
 const toggleDrawer = name => S.info && openDrawer(S.drawer === name ? null : name);
@@ -4047,7 +4247,7 @@ async function reloadThread(id) {
 // Chat messages; a live call also writes what GPT-Live said (`voice`) and the requests it
 // handed to the engine (`request`).
 const msgEl = m => (m.role === 'assistant'
-  ? h('div', { class: 'msg assistant md', html: md(m.text) })
+  ? h('div', { class: 'msg assistant md', html: md(m.text).replace(/scratch pad \(#(\d+)\)/g, '<a class="pad-ref" href="#" data-card="$1">scratch pad (#$1)</a>') })
   : m.role === 'voice' ? h('div', { class: 'msg voice' }, m.text)
     : m.role === 'request' ? h('div', { class: 'msg note' }, `Asked the engine: ${m.text}`)
       : h('div', { class: 'msg user' }, m.text));
@@ -4113,6 +4313,7 @@ function renderConvo() {
   send.classList.toggle('primary', c.stopId == null);
   send.classList.toggle('danger', c.stopId != null);
   send.disabled = busy && c.stopId == null;
+  $('#chat-draw').disabled = busy;
 }
 
 async function sendChat() {
@@ -4757,6 +4958,7 @@ function toggleHelp() {
           row(['c'], 'Chat'),
           row(['r'], 'Review drawer: summary, drafts, submit'),
           row(['f'], 'LLM findings: import a review, list, restore'),
+          row(['s'], 'Scratch pad: notes and diagrams the engine drew, linked to the code'),
           row([`${MOD}+Enter`], 'Save the comment / send the question'),
           row(['Esc'], 'Close whatever is open'),
         ]),
@@ -4805,6 +5007,7 @@ function onKeyDown(e) {
   else if (e.key === 'c') toggleDrawer('chat');
   else if (e.key === 'r') toggleDrawer('review');
   else if (e.key === 'f') toggleDrawer('findings');
+  else if (e.key === 's') toggleDrawer('pad');
   else if ((e.key === ']' || e.key === '[') && S.walk) walkStep(e.key === ']' ? 1 : -1);
   else if (e.key === ' ' && S.walk) toggleWalkPlay();
   else if (e.key === '/') $('#file-filter').focus();
@@ -4874,6 +5077,12 @@ function wire() {
       openSymbol(codePane, codeCell.parentElement, codeCell, e.clientX, e.clientY, !e.altKey);
       return;
     }
+    const padRef = e.target.closest('a.pad-ref');
+    if (padRef) {
+      e.preventDefault();
+      openPadCard(+padRef.dataset.card);
+      return;
+    }
     const ref = e.target.closest('a.code-ref');
     if (ref) {
       e.preventDefault();
@@ -4916,6 +5125,11 @@ function wire() {
   $('#voice-chip').addEventListener('click', toggleVoiceDialog);
   $('#btn-live').addEventListener('click', toggleLive);
   $('#btn-focus').addEventListener('click', toggleFocus);
+  $('#btn-pad').addEventListener('click', () => toggleDrawer('pad'));
+  $('#pad-wide').addEventListener('click', togglePadWide);
+  $('#pad-body').addEventListener('click', onPadClick);
+  $('#pad-body').addEventListener('keydown', onPadClick);
+  $('#chat-draw').addEventListener('click', drawChat);
   // A call must not outlive its page: the browser end of the audio goes with it.
   window.addEventListener('pagehide', () => { if (S.live) navigator.sendBeacon('/api/live/stop'); });
 
@@ -5027,6 +5241,7 @@ async function boot() {
   loadFoldPrefs();
   S.viewed = new Map(Object.entries(loadPref(viewedKey(), {})));
   S.focus = S.info.mode === 'local' && loadPref(focusKey(), false) === true;
+  S.pad.wide = loadPref(PAD_WIDE_KEY, false) === true;
   renderFocusButton();
   S.remote.show = loadPref(REMOTE_SHOW_KEY, true) !== false;
   const form = loadPref(reviewKey(), {});
@@ -5057,6 +5272,7 @@ async function boot() {
   const [drafts, threads] = await Promise.all([get('/api/drafts'), get('/api/threads')]);
   S.drafts = drafts || [];
   S.threads = threads || [];
+  loadPad();
   renderDraftCounts();
   renderAllAnnotations();
 }
