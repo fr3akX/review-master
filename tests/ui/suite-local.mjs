@@ -30,6 +30,21 @@ export default async page => {
   await page.waitFor(() => document.querySelector('.card.draft'));
   check('drafts stay', await q(() => document.querySelectorAll('.card.draft').length === 1));
 
+  // ── Focus mode: the page follows an edit on disk to its lines and marks them
+  await q(() => { document.querySelector('#btn-focus').click(); window.scrollTo(0, 0); document.querySelector('#main').scrollTop = 0; });
+  check('Focus is on for this review', await q(() => document.querySelector('#btn-focus').classList.contains('on') && !document.querySelector('#btn-focus').hidden));
+  writeFileSync(handler, original + '\n# edited while reviewing\n# followed in focus mode\n');
+  await page.waitFor(() => document.querySelector('tr.edited'), 6000);
+  const followed = await q(() => {
+    const rows = [...document.querySelectorAll('tr.edited')];
+    const r = rows[0].getBoundingClientRect();
+    return { n: rows.length, text: rows[0].textContent, file: rows[0].closest('section.file').querySelector('.file-head .path').textContent, current: S.current && S.current.path, inView: r.top >= 0 && r.bottom <= innerHeight };
+  });
+  check('focus mode goes to the edited line and marks only it', followed.n === 1 && followed.text.includes('# followed in focus mode') &&
+    followed.file.includes('handler.py') && followed.current === 'src/api/handler.py' && followed.inView, JSON.stringify(followed));
+  await q(() => document.querySelector('#btn-focus').click());
+  check('turning focus off clears the marks', await q(() => !document.querySelector('tr.edited') && !document.querySelector('#btn-focus').classList.contains('on')));
+
   // ── Save review: Markdown in the cache directory, in the findings shape
   await q(() => { window.confirm = () => true; });
   await page.key('r');

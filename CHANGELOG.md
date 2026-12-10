@@ -2,6 +2,15 @@
 
 Each release's section also becomes its GitHub release notes.
 
+## [0.13.0] - 2026-12-10
+
+### Added
+- Focus mode for local reviews (**Focus** in the header): as edits land on disk — a
+  coding agent's, the Claude Code session's — the page goes to the first lines each edit
+  touched and marks every line it added or deleted, until the next edit. Remembered per
+  review.
+- Live-update events (`change`) name the lines each edit touched (`edits`).
+
 ## [0.12.5] - 2026-12-10
 
 ### Added

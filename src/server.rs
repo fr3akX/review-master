@@ -293,7 +293,13 @@ impl AppState {
         let before: HashMap<&str, String> = old.full.files.iter().map(|f| (f.path.as_str(), file_sig(f))).collect();
         let changed: Vec<&str> = snapshot.full.files.iter().filter(|f| before.get(f.path.as_str()) != Some(&file_sig(f))).map(|f| f.path.as_str()).collect();
         let removed: Vec<&str> = old.full.files.iter().filter(|f| snapshot.full.file(&f.path).is_none()).map(|f| f.path.as_str()).collect();
-        let event = json!({ "type": "change", "changed": changed, "removed": removed, "head": snapshot.head_sha });
+        // What each edit touched, so a page in focus mode can follow it.
+        let edits: serde_json::Map<String, Value> = changed
+            .iter()
+            .filter_map(|p| snapshot.full.file(p).map(|new| (*p, edited_lines(old.full.file(p), new))))
+            .map(|(p, lines)| (p.to_owned(), json!(lines)))
+            .collect();
+        let event = json!({ "type": "change", "changed": changed, "removed": removed, "head": snapshot.head_sha, "edits": edits });
         {
             let mut scope = self.scope.lock().unwrap();
             let mut excluded: Vec<String> = scope.excluded.iter().filter(|p| snapshot.full.file(p).is_some()).cloned().collect();
@@ -306,6 +312,38 @@ impl AppState {
         *self.change.write().unwrap() = Arc::new(snapshot);
         Ok(Some(event))
     }
+}
+
+/// Most lines one edit reports per file (a page highlights them all).
+const MAX_EDITED_LINES: usize = 400;
+
+/// The lines an edit touched in a file's diff, as `[side, line]`: added lines that were
+/// not added before (RIGHT, head numbering) and base lines newly deleted (LEFT, base
+/// numbering). Lines are matched by text, so a line that only moved is not reported;
+/// an edit that only took changes back reports nothing.
+fn edited_lines(old: Option<&crate::diff::FileEntry>, new: &crate::diff::FileEntry) -> Vec<(&'static str, u64)> {
+    let mut before: HashMap<(bool, &str), usize> = HashMap::new();
+    for l in old.into_iter().flat_map(|f| &f.hunks).flat_map(|h| &h.lines) {
+        if l.kind != Kind::Ctx {
+            *before.entry((l.kind == Kind::Add, l.text.as_str())).or_default() += 1;
+        }
+    }
+    let mut out = Vec::new();
+    for l in new.hunks.iter().flat_map(|h| &h.lines) {
+        let (add, at) = match l.kind {
+            Kind::Ctx => continue,
+            Kind::Add => (true, l.new.map(|n| ("RIGHT", n))),
+            Kind::Del => (false, l.old.map(|n| ("LEFT", n))),
+        };
+        match before.get_mut(&(add, l.text.as_str())) {
+            Some(n) if *n > 0 => *n -= 1,
+            _ => out.extend(at),
+        }
+        if out.len() >= MAX_EDITED_LINES {
+            break;
+        }
+    }
+    out
 }
 
 // ---- drafts -----------------------------------------------------------------
@@ -2833,6 +2871,19 @@ async fn folds(State(st): State<Arc<AppState>>, Query(q): Query<PathQuery>) -> A
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_edit_reports_the_lines_it_added_or_newly_deleted() {
+        let diff = |body: &str| Model::parse(&format!("diff --git a/f.rs b/f.rs\n--- a/f.rs\n+++ b/f.rs\n{body}"));
+        let before = diff("@@ -1,4 +1,4 @@\n a\n-b\n+B\n c\n d\n");
+        // The edit keeps B, adds a second B (same text, new line) and E, and deletes d.
+        let after = diff("@@ -1,4 +1,5 @@\n a\n-b\n+B\n+B\n c\n-d\n+E\n");
+        assert_eq!(edited_lines(before.file("f.rs"), after.file("f.rs").unwrap()), vec![("RIGHT", 3), ("LEFT", 4), ("RIGHT", 5)]);
+        // Taking a change back reports nothing; a file new to the diff reports all its changes.
+        let reverted = diff("@@ -1,4 +1,4 @@\n a\n b\n c\n d\n");
+        assert!(edited_lines(before.file("f.rs"), reverted.file("f.rs").unwrap()).is_empty());
+        assert_eq!(edited_lines(None, before.file("f.rs").unwrap()), vec![("LEFT", 2), ("RIGHT", 2)]);
+    }
 
     #[test]
     fn only_loopback_host_names_reach_the_api() {

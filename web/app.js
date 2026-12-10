@@ -53,6 +53,8 @@ const S = {
   engineDlg: null, // open engine dialog (engine, model, effort, sign-in)
   voice: { settings: null, rec: null, dlg: null }, // dictation: provider settings, the recording in progress, the open Voice dialog
   live: null, // the live voice conversation: { phase, pc, stream, audio, captions, requests, muted, voice }
+  focus: false, // focus mode: follow edits on disk (local reviews)
+  edited: new Map(), // path → [[side, line]] the last edit touched (focus mode marks them)
   io: null, // IntersectionObserver that lazily loads diffs
   sym: null, // { el } — open symbol (LSP) popup
   foldOverrides: new Map(), // "path|foldKey" → open: per-fold choices since the last tests-toggle flip (persisted)
@@ -1061,6 +1063,60 @@ async function applyChange(ev) {
   if (S.flows.list && !S.flows.running) loadFlows();
   const n = touched.size;
   if (n) toast(`${plural(n, 'file')} changed on disk: ${[...touched].slice(0, 3).join(', ')}${n > 3 ? ', …' : ''}`, 'info', 3500);
+  if (S.focus) followEdits(ev).catch(() => {});
+}
+
+// ───────────── focus mode ─────────────
+// A local review updates as files change on disk; in focus mode the page follows those
+// edits (a coding agent's, the Claude Code session's, yours): it goes to the first lines
+// an edit touched and marks them all, until the next edit.
+
+const focusKey = () => `review-master:focus:${prId()}`;
+
+function renderFocusButton() {
+  const b = $('#btn-focus');
+  b.hidden = S.info.mode !== 'local';
+  b.classList.toggle('on', S.focus);
+  b.setAttribute('aria-pressed', String(S.focus));
+  b.title = S.focus
+    ? 'Focus mode on: the page follows edits on disk and marks the changed lines (click to stop following)'
+    : 'Focus mode: follow edits on disk as they happen (a coding agent\'s, the Claude Code session\'s), scrolled to and marked';
+}
+
+function toggleFocus() {
+  S.focus = !S.focus;
+  savePref(focusKey(), S.focus);
+  if (!S.focus) clearEditMarks();
+  renderFocusButton();
+  toast(S.focus ? 'Focus mode: following edits as they land' : 'Focus mode off', 'info', 2500);
+}
+
+function clearEditMarks() {
+  S.edited = new Map();
+  for (const tr of document.querySelectorAll('tr.edited')) tr.classList.remove('edited');
+}
+
+// Mark the lines the last edit touched in a pane (also when its diff loads later).
+function markEdits(pane) {
+  for (const [side, line] of S.edited.get(pane.path) || []) {
+    const tr = pane.rows.get(anchorKey(side, line));
+    if (tr) tr.classList.add('edited');
+  }
+}
+
+async function followEdits(ev) {
+  const edits = ev.edits || {};
+  const changed = (ev.changed || []).filter(p => S.files.has(p));
+  clearEditMarks();
+  S.edited = new Map(changed.filter(p => (edits[p] || []).length).map(p => [p, edits[p]]));
+  const target = changed.find(p => S.edited.has(p)) ?? changed[0];
+  if (!target) return;
+  closeViewer(); // the diff shows what changed
+  const first = (edits[target] || [])[0];
+  if (!first) return jumpToFile(S.files.get(target)); // only took changes back
+  await revealLine(target, first[0], first[1]);
+  const pane = S.files.get(target)?.pane;
+  if (pane) markEdits(pane);
 }
 
 // ───────────── engine dialog ─────────────
@@ -1897,6 +1953,7 @@ async function loadDiff(fs) {
   if (fs.file.status !== 'deleted') warmLsp(fs.path);
   if (!isRendered(fs)) fs.body.replaceChildren(fs.pane.table);
   renderAnnotations(fs.pane);
+  markEdits(fs.pane);
   if (fs.file.status !== 'deleted') attachFolds(fs.pane);
   if (isRendered(fs)) await showFileBody(fs);
 }
@@ -4858,6 +4915,7 @@ function wire() {
   $('#engine-chip').addEventListener('click', toggleEngineDialog);
   $('#voice-chip').addEventListener('click', toggleVoiceDialog);
   $('#btn-live').addEventListener('click', toggleLive);
+  $('#btn-focus').addEventListener('click', toggleFocus);
   // A call must not outlive its page: the browser end of the audio goes with it.
   window.addEventListener('pagehide', () => { if (S.live) navigator.sendBeacon('/api/live/stop'); });
 
@@ -4968,6 +5026,8 @@ async function boot() {
   $('#hide-tests').addEventListener('change', e => setExcludeTests(e.target.checked));
   loadFoldPrefs();
   S.viewed = new Map(Object.entries(loadPref(viewedKey(), {})));
+  S.focus = S.info.mode === 'local' && loadPref(focusKey(), false) === true;
+  renderFocusButton();
   S.remote.show = loadPref(REMOTE_SHOW_KEY, true) !== false;
   const form = loadPref(reviewKey(), {});
   if (typeof form.body === 'string') S.review.body = form.body;

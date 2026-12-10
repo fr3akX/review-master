@@ -6,7 +6,8 @@ worktree path — the open request is resolved from the branch, its upstream, or
 head commit — or just at your **local changes**, and it opens a local web UI:
 
 - **review local changes** before there is a request — commits, staged and unstaged
-  edits, untracked files; edits on disk show up live, and the review is saved as
+  edits, untracked files; edits on disk show up live — in **focus mode** the page
+  follows each edit to its lines and marks them — and the review is saved as
   Markdown an agent can act on (see [Local changes](#local-changes));
 - **started from Claude Code, the session itself is the LLM**: ask in the review chat
   for a change and watch the edit appear in the diff — no API key, no second agent
@@ -197,6 +198,11 @@ Untracked files come in as new files (`.gitignore` respected; at most 200).
   are redrawn, with a note saying which. **Reload changes** in the header re-reads at
   once. Drafts, chats and exclusions stay; a summary or flows written for the earlier
   state are marked outdated (with **Regenerate**) rather than regenerated on every edit.
+- **Focus** in the header (local reviews) follows the edits as they land — a coding
+  agent's, the Claude Code session's: each time files change on disk, the page goes to
+  the first lines the edit touched and marks every line it added or deleted (an amber
+  bar), until the next edit. Click it again to stop following; it is remembered per
+  review.
 - **Save review** in the review drawer writes the summary and the drafts to
   `<cache dir>/review-<branch>.md`. Each comment is a
   `### [severity] title (path:line)` section, the shape `--findings` imports and the

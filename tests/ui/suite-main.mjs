@@ -19,6 +19,7 @@ export default async page => {
   check('8 files', st.files === 8, JSON.stringify(st));
   check('viewed counter', st.viewed === '0/8 viewed', st.viewed);
   check('PR comments pill', st.remote === 'PR comments · 3' && !st.remoteHidden, JSON.stringify(st));
+  check('Focus mode is only for local reviews', await q(() => document.querySelector('#btn-focus').hidden));
 
   // ── intraline marks in handler.py
   const marks = await q(() => [...[...document.querySelectorAll('section.file')].find(s => s.querySelector('.file-head').textContent.includes('handler.py'))
